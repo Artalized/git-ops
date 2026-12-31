@@ -1,0 +1,12 @@
+# Resolve the operation and dry-run it, writing nothing to the repository.
+#
+# The plan is emitted as a JSON string rather than as separate typed keys so
+# that every downstream node takes the whole resolved operation as one input and
+# no node re-derives topology.
+
+type: script
+label: "Resolve target and dry-run"
+script: git-ops:nodes/precheck/scripts/precheck.py
+outputs:
+  plan:
+    type: string

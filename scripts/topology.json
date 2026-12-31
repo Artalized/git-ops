@@ -1,0 +1,64 @@
+{
+  "repoLabel": "",
+  "root": "master",
+  "commitLimit": 30,
+  "confidenceThreshold": 0.8,
+  "testCommand": "",
+  "publishEnabled": false,
+  "remote": "origin",
+  "strategyLabels": {
+    "merge": "merge commit",
+    "squash": "squash & merge",
+    "rebase": "rebase"
+  },
+  "parents": {},
+  "fallbackType": "task",
+  "types": [
+    {
+      "id": "master",
+      "label": "Trunk",
+      "match": "^(master|main)$",
+      "upstream": null,
+      "strategy": null
+    },
+    {
+      "id": "develop",
+      "label": "Integration",
+      "match": "^develop$",
+      "upstream": "master",
+      "strategy": "merge"
+    },
+    {
+      "id": "milestone",
+      "label": "Milestone",
+      "match": "^milestone/",
+      "upstream": "develop",
+      "strategy": "merge"
+    },
+    {
+      "id": "task",
+      "label": "Task",
+      "match": "^task/",
+      "upstream": {
+        "rule": "nearest-ancestor",
+        "among": "milestone",
+        "fallback": "develop"
+      },
+      "strategy": "squash"
+    },
+    {
+      "id": "release",
+      "label": "Release",
+      "match": "^release/",
+      "upstream": "master",
+      "strategy": "merge"
+    },
+    {
+      "id": "hotfix",
+      "label": "Hotfix",
+      "match": "^hotfix/",
+      "upstream": "master",
+      "strategy": "merge"
+    }
+  ]
+}

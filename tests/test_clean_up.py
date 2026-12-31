@@ -1,0 +1,196 @@
+# Copyright 2026 Dennis Logghe
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Which branches count as merged, and what the clean-up pipeline deletes of them."""
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import fixture_repository
+import pytest
+from fixture_repository import git
+from test_branch_pipeline_nodes import node, run_node
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import branch_topology
+import landed_work
+import merged_branches
+
+TASK = "task/clean-widget"
+MILESTONE = "milestone/v2-auth"
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    """A repository with one task that is ahead of its milestone without a conflict."""
+    repository = fixture_repository.build(tmp_path / "workspace")
+    fixture_repository.add_clean_task(repository, TASK)
+    return repository
+
+
+def output(workspace: Path, *arguments: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(workspace), *arguments], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def squash(workspace: Path, name: str = TASK) -> None:
+    git(workspace, "checkout", "--quiet", MILESTONE)
+    git(workspace, "merge", "--quiet", "--squash", name)
+    git(workspace, "commit", "--quiet", "--message", f"Integrate {name} (squashed)")
+
+
+def commit_widget(workspace: Path, content: str) -> None:
+    (workspace / "widget.txt").write_text(content)
+    git(workspace, "add", "widget.txt")
+    git(workspace, "commit", "--quiet", "--message", "Change the widget")
+
+
+def is_landed(workspace: Path, name: str = TASK) -> bool:
+    return landed_work.is_landed(branch_topology.GitSource(workspace), name, MILESTONE)
+
+
+def clean_up(workspace: Path, *names: str) -> subprocess.CompletedProcess:
+    script = node("delete-merged", "delete-merged.py")
+    return run_node(script, workspace, {"branches": " ".join(names)})
+
+
+def branches(workspace: Path) -> list[str]:
+    return output(workspace, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+
+
+def test_a_squash_lands_a_branch_and_an_update_keeps_it_landed(workspace):
+    assert not is_landed(workspace)
+    squash(workspace)
+    assert is_landed(workspace)
+    git(workspace, "checkout", "--quiet", TASK)
+    git(workspace, "merge", "--quiet", "--no-edit", MILESTONE)
+    assert is_landed(workspace)
+
+
+def test_a_squash_stays_landed_after_the_parent_changed_the_same_lines(workspace):
+    squash(workspace)
+    commit_widget(workspace, "Something else\n")
+    commit_widget(workspace, "Something else again\n")
+    assert is_landed(workspace)
+
+
+def test_a_reverted_squash_is_not_landed_also_after_new_changes(workspace):
+    squash(workspace)
+    git(workspace, "revert", "--no-edit", "HEAD")
+    assert not is_landed(workspace)
+    commit_widget(workspace, "Another widget\n")
+    assert not is_landed(workspace)
+
+
+def test_a_branch_that_went_on_after_its_squash_is_not_landed(workspace):
+    squash(workspace)
+    commit_widget(workspace, "Something else\n")
+    git(workspace, "checkout", "--quiet", TASK)
+    commit_widget(workspace, "More work\n")
+    assert not is_landed(workspace)
+
+
+def test_a_conflict_without_a_squash_is_not_landed(workspace):
+    assert not is_landed(workspace, "task/login-form")
+
+
+def test_a_binary_file_in_conflict_never_counts_as_landed(workspace):
+    git(workspace, "checkout", "--quiet", "-b", "task/logo", MILESTONE)
+    for branch, content in (("task/logo", b"\0one"), (MILESTONE, b"\0two")):
+        git(workspace, "checkout", "--quiet", branch)
+        (workspace / "logo.png").write_bytes(content)
+        git(workspace, "add", "logo.png")
+        git(workspace, "commit", "--quiet", "--message", "Add a logo")
+    assert not is_landed(workspace, "task/logo")
+
+
+def test_the_check_writes_nothing_to_the_repository(workspace):
+    objects = workspace / ".git/objects"
+    before = sorted(objects.rglob("*"))
+    is_landed(workspace)
+    assert sorted(objects.rglob("*")) == before
+
+
+def test_a_clean_up_deletes_what_is_merged_and_says_how_to_undo_it(workspace):
+    squash(workspace)
+    commit = output(workspace, "rev-parse", TASK)
+
+    completed = clean_up(workspace, TASK, "task/login-form", "task/unknown")
+
+    assert completed.returncode == 0, completed.stderr
+    assert TASK not in branches(workspace)
+    assert "task/login-form" in branches(workspace)
+    assert f"Kept task/login-form: {MILESTONE} does not have all of its work" in completed.stdout
+    assert "Kept task/unknown: it does not exist" in completed.stdout
+    deleted = next(line for line in completed.stdout.splitlines() if line.startswith("Deleted"))
+    subprocess.run(deleted.split("back: ")[1], shell=True, cwd=workspace, check=True)
+    assert output(workspace, "rev-parse", TASK) == commit
+
+
+def test_a_clean_up_shows_each_outcome_on_the_run(workspace, tmp_path, monkeypatch):
+    progress = tmp_path / "progress.txt"
+    monkeypatch.setenv("ARTALIZED_HEADLINE_FILE", str(progress))
+    squash(workspace)
+    completed = clean_up(workspace, TASK, "task/unknown")
+    assert progress.read_text() == completed.stdout
+    assert len(completed.stdout.splitlines()) == 2
+
+
+def test_a_clean_up_that_deletes_nothing_fails_with_the_reasons(workspace):
+    completed = clean_up(workspace, TASK)
+    assert completed.returncode == 1
+    assert f"{TASK}: {MILESTONE} does not have all of its work" in completed.stderr
+    assert TASK in branches(workspace)
+
+
+@pytest.mark.parametrize("names", [("develop",), (MILESTONE,), ("master",), ()])
+def test_a_clean_up_keeps_the_branches_that_others_build_on(workspace, names):
+    git(workspace, "checkout", "--quiet", "--detach")
+    before = branches(workspace)
+    assert clean_up(workspace, *names).returncode == 1
+    assert branches(workspace) == before
+
+
+def test_a_clean_up_keeps_a_branch_that_is_open_in_a_clean_worktree(workspace):
+    squash(workspace)
+    git(workspace, "worktree", "add", "--quiet", str(workspace / ".worktrees/task"), TASK)
+    completed = clean_up(workspace, TASK)
+    assert "it is open in " in completed.stderr
+    assert TASK in branches(workspace)
+
+
+def test_a_clean_up_keeps_a_branch_in_the_middle_of_a_rebase(workspace):
+    worktree = workspace / ".worktrees/task"
+    git(workspace, "worktree", "add", "--quiet", str(worktree), TASK)
+    subprocess.run(
+        ["git", "rebase", "--exec", "false", MILESTONE], cwd=worktree, capture_output=True, check=False
+    )
+    squash(workspace)
+    assert clean_up(workspace, TASK).returncode == 1
+    assert TASK in branches(workspace)
+
+
+def test_a_clean_up_keeps_long_lived_branches(workspace):
+    squash(workspace)
+    settings = workspace / ".artalized"
+    settings.mkdir()
+    (settings / "branch-ops.json").write_text(json.dumps({"longLived": [TASK]}))
+    assert "it is long-lived" in clean_up(workspace, TASK).stderr
+    shutil.rmtree(settings)
+    reasons = merged_branches.reasons_to_keep(branch_topology.GitSource(workspace), {})
+    assert reasons["requirements"] == "long-lived"

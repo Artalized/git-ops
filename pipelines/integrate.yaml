@@ -1,0 +1,287 @@
+pipeline:
+  id: integrate
+  pack: artalized/git-ops
+  user_invocable: true
+  description: Merge several branches into a target one at a time, test each merge, and fast-forward after approval.
+  keywords:
+    - integrate branches
+    - merge branches
+    - merge several branches
+    - git integrate
+    - merge train
+
+  # Nothing here selects or writes a test command: the scripts take them from the target's
+  # commit. The one agent node only reads; a script applies the changes it answers with. The
+  # nodes share their state in a file in the git directory under the key the survey hands on,
+  # which a continued run reuses; each also references its predecessor for ordering.
+  inputs:
+    branches:
+      type: text
+      label: "Branches to integrate (space, comma or line separated)"
+      source: external
+    target_branch:
+      type: branch
+      label: "Target branch (empty = the main branch)"
+      source: external
+      default: ""
+    resolve:
+      type: choice
+      label: "Conflicts and failing merges"
+      source: external
+      choices: [agent, "off"]
+      default: agent
+    check_only:
+      type: boolean
+      label: "Only report collisions and merge order"
+      source: external
+      default: false
+
+  nodes:
+    begin:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1001
+      type: start
+      run_lane: branch-ops
+
+    survey:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1002
+      type: script
+      label: "Trial Merges and Order"
+      script: git-ops:nodes/integrate/scripts/survey.py
+      outputs:
+        report: {type: string}
+        check_only: {type: boolean}
+        state: {type: string}
+      input:
+        upstream_output: "${nodes.begin.output}"
+        branches: "${pipeline.branches}"
+        target_branch: "${pipeline.target_branch}"
+        resolve: "${pipeline.resolve}"
+        check_only: "${pipeline.check_only}"
+      ends_run:
+        status: completed
+        message: "Check only: nothing was merged."
+        when:
+          output: check_only
+          equals: true
+
+    prepare:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1003
+      type: script
+      label: "Read Test Commands"
+      script: git-ops:nodes/integrate/scripts/prepare.py
+      outputs:
+        needs_confirmation: {type: boolean}
+        commands: {type: string}
+      input:
+        state: "${nodes.survey.state}"
+        survey: "${nodes.survey.report}"
+
+    confirm_tests:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1004
+      type: script
+      interactive: true
+      label: "Confirm Test Commands"
+      script: git-ops:nodes/integrate/scripts/confirm_tests.py
+      outputs:
+        decision: {type: enum, values: [run, stop]}
+      input:
+        state: "${nodes.survey.state}"
+        commands:
+          from: "${nodes.prepare.commands}"
+          when: "nodes.prepare.needs_confirmation == true"
+      non_interactive:
+        ends_run:
+          status: failed
+          message: >-
+            This run cannot ask for confirmation of test commands. Add
+            .artalized/integrate.json to the target branch and commit it.
+      ends_run:
+        status: halted
+        message: "Stopped: the test commands were not confirmed."
+        when:
+          output: decision
+          equals: stop
+
+    baseline:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1005
+      type: script
+      label: "Test the Unchanged Target"
+      script: git-ops:nodes/integrate/scripts/baseline.py
+      outputs:
+        order: {type: string}
+      input:
+        state: "${nodes.survey.state}"
+        commands: "${nodes.prepare.commands}"
+        confirmation: "${nodes.confirm_tests.decision}"
+
+    integrate_each:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1006
+      type: fan-out
+      label: "Each Branch"
+      dynamic: true
+      concurrency: sequential
+      input:
+        upstream_output: "${nodes.baseline.order}"
+
+    merge_branch:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1007
+      type: script
+      label: "Merge and Test"
+      script: git-ops:nodes/integrate/scripts/merge_branch.py
+      outputs:
+        needs_agent: {type: boolean}
+        briefing: {type: string}
+        worktree: {type: string}
+      input:
+        state: "${nodes.survey.state}"
+        upstream_output: "${nodes.integrate_each.output}"
+        branch: "${item.value}"
+
+    repair:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1008
+      type: agent
+      label: "Repair the Merge"
+      contract: integrate
+      model: sonnet
+      model_reason: >-
+        Reconciling two sides of a change takes code judgement; the checks and tests that
+        follow bound a wrong answer.
+      context: fresh
+      tools: [Read, Grep, Glob]
+      working_directory: "${nodes.merge_branch.worktree}"
+      input:
+        briefing:
+          from: "${nodes.merge_branch.briefing}"
+          when: "nodes.merge_branch.needs_agent == true"
+
+    check_repair:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1009
+      type: script
+      label: "Check the Repair"
+      script: git-ops:nodes/integrate/scripts/check_repair.py
+      outputs:
+        verdict: {type: enum, values: [done, retry]}
+      input:
+        state: "${nodes.survey.state}"
+        needed:
+          from: "${nodes.merge_branch.needs_agent}"
+          when: "nodes.merge_branch.needs_agent == true"
+        summary: "${nodes.repair.summary}"
+        edits: "${nodes.repair.edits}"
+        write: "${nodes.repair.write}"
+        remove_files: "${nodes.repair.remove_files}"
+      retry:
+        max_attempts: 1
+        from: repair
+        when: "nodes.check_repair.verdict == 'retry'"
+
+    settle:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b100a
+      type: script
+      label: "Branch Outcome"
+      script: git-ops:nodes/integrate/scripts/settle.py
+      outputs:
+        output: "stdout"
+      input:
+        state: "${nodes.survey.state}"
+        branch: "${item.value}"
+        merged: "${nodes.merge_branch.needs_agent}"
+        repaired: "${nodes.check_repair.verdict}"
+
+    sync:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b100b
+      type: merge
+      label: "All Branches Done"
+      input:
+        upstream_output: "${nodes.settle.output}"
+
+    verify_final:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b100c
+      type: script
+      label: "Test the Final Result"
+      script: git-ops:nodes/integrate/scripts/verify_final.py
+      outputs:
+        offer: {type: boolean}
+        blocked: {type: boolean}
+        report: {type: string}
+      input:
+        state: "${nodes.survey.state}"
+        outcomes: "${nodes.sync.output}"
+      ends_run:
+        status: halted
+        message: "Tests fail on the final result; nothing is offered for approval."
+        when:
+          output: blocked
+          equals: true
+
+    approve:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b100d
+      type: script
+      interactive: true
+      label: "Approve the Report"
+      script: git-ops:nodes/integrate/scripts/approve.py
+      outputs:
+        decision: {type: enum, values: [approve, reject]}
+      input:
+        state: "${nodes.survey.state}"
+        report:
+          from: "${nodes.verify_final.report}"
+          when: "nodes.verify_final.offer == true"
+      non_interactive:
+        outputs:
+          decision: reject
+
+    apply:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b100e
+      type: script
+      label: "Fast-forward the Target"
+      script: git-ops:nodes/integrate/scripts/apply.py
+      outputs:
+        applied: {type: boolean}
+        can_push: {type: boolean}
+        target: {type: string}
+        commit: {type: string}
+        message: {type: string}
+      input:
+        state: "${nodes.survey.state}"
+        decision:
+          from: "${nodes.approve.decision}"
+          when: "nodes.approve.decision == 'approve'"
+      ends_run:
+        status: halted
+        message: "The target moved during the run; nothing was changed."
+        when:
+          output: applied
+          equals: false
+
+    push_gate:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b100f
+      type: script
+      interactive: true
+      label: "Push?"
+      script: git-ops:nodes/integrate/scripts/push_gate.py
+      outputs:
+        decision: {type: enum, values: [push, keep_local]}
+      input:
+        state: "${nodes.survey.state}"
+        target:
+          from: "${nodes.apply.target}"
+          when: "nodes.apply.can_push == true"
+      non_interactive:
+        outputs:
+          decision: keep_local
+
+    push:
+      uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b1010
+      type: script
+      label: "Push the Target"
+      script: git-ops:nodes/integrate/scripts/push.py
+      capabilities:
+        publish_branch:
+          branch: "${nodes.apply.target}"
+          force: false
+      input:
+        state: "${nodes.survey.state}"
+        decision:
+          from: "${nodes.push_gate.decision}"
+          when: "nodes.push_gate.decision == 'push'"

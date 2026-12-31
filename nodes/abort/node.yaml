@@ -1,0 +1,9 @@
+# End the run as failed, carrying the reason that got it here.
+#
+# The node exits non-zero deliberately: an aborted supervised write must reach
+# the caller as a failed run so a client's optimistic prediction is rolled
+# back rather than left applied.
+
+type: script
+label: "Abort the run"
+script: git-ops:nodes/abort/scripts/abort.py

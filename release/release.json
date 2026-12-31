@@ -1,0 +1,6 @@
+{
+  "pack": "git-ops",
+  "repository": "Artalized/git-ops",
+  "publisher": "artalized",
+  "description": "Git automation pipelines for Artalized: commit (atomic conventional commits), rebase, optimize (history clean-up with tree-integrity verification), land and update (land or update a branch after your tests and an AI review)."
+}

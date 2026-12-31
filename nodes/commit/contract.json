@@ -1,0 +1,11 @@
+{
+  "name": "commit",
+  "input": "staged_files_and_diff_context",
+  "output": {
+    "groups": {
+      "type": "list",
+      "description": "Ordered list of commit groups, each an object with a conventional-commit 'message' string and a 'files' array of paths. The downstream execute-plan.sh script iterates this list, running 'git add <files>' + 'git commit -m <message>' per entry. Every staged file appears in exactly one group."
+    }
+  },
+  "description": "Analyzes the staged diff and clusters the changes into atomic logical groups, authoring one conventional-commit message per group (honoring commit-standards.md). When the caller supplied trigger-time wording, it is the primary basis for the messages; otherwise the messages are authored purely from the diff analysis. Emits the commit plan JSON (groups) for the execute-plan.sh node. This is the sole non-deterministic node in the decomposed commit pipeline; all mechanical git work is owned by script nodes."
+}

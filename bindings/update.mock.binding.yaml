@@ -1,0 +1,12 @@
+# Mock wiring for the `update` pipeline.
+#
+# Resolves the `branch-review` contract to a scripted mock workflow reporting a
+# confidence above the pack's threshold, so a run on this profile takes the
+# autonomous path with no real LLM and no human turn.
+
+binding:
+  pipeline: update
+  profile: mock
+  ai_tool: artalized-mock-agent
+  resolve:
+    branch-review: mock:branch-review

@@ -1,0 +1,10 @@
+# Publish the integrated ref, only ever behind the human turn.
+#
+# A script node runs under a deny-by-default sandbox with no network grant, so
+# the node reports that publishing is not enabled and leaves the integration on
+# local refs unless the operator has both configured a remote and enabled
+# publishing in the pack's configuration.
+
+type: script
+label: "Publish the integrated ref"
+script: git-ops:nodes/push/scripts/push.py

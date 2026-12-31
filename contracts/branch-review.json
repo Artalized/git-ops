@@ -1,0 +1,16 @@
+{
+  "name": "branch-review",
+  "input": "changes",
+  "output": {
+    "confidence": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    }
+  },
+  "description": "Review the change a supervised integrate or update would land and report a confidence in it. `confidence` is a decimal between 0 and 1 written as text, because an agent writes its declared outputs as text; the pack's gate parses it and compares it against the configured threshold. `summary` is the one-paragraph finding the human sees if the run escalates. Both values must also close the agent's final message as one JSON object: the engine writes a contract's declared outputs to the run's variable store, but a contract-based node may not restate those outputs and startup validation refuses a downstream reference to them without that restatement, so the node's own output channel is what carries the review to the gate.",
+  "tools": [
+    "write_output"
+  ]
+}

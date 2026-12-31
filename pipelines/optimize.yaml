@@ -1,0 +1,226 @@
+pipeline:
+  id: optimize
+  pack: artalized/git-ops
+  description: Squash, reorder and clean up a branch's commit history.
+  keywords:
+    - optimize history
+    - squash commits
+    - clean up commits
+
+  # REQ-PIPELINE-035: the run parameters are declared as external inputs the
+  # caller supplies at trigger time (CLI/UI launch), not collected through
+  # mid-run interactive prompts. `source_branch` is required and selects the
+  # branch the run optimizes; `target_branch` and `mode` are optional with
+  # sensible defaults. Referenced downstream as ${pipeline.<input_id>}.
+  inputs:
+    source_branch:
+      type: branch
+      label: "Source branch to optimize"
+      source: external
+    target_branch:
+      type: branch
+      label: "Target branch to optimize against (empty = the main branch)"
+      source: external
+      default: ""
+    mode:
+      type: choice
+      label: "Optimization mode"
+      source: external
+      default: "default"
+      choices:
+        - default
+        - 2-pass
+
+  nodes:
+    begin:
+      uuid: a7cc61f2-4235-4161-87d5-0a5d13e8dee2
+      type: start
+      run_lane: main
+
+    check_preconditions:
+      uuid: 97988922-5164-46aa-a2f2-7da3c99d1617
+      type: script
+      label: "Check Preconditions"
+      script: git-ops:nodes/optimize/scripts/check-preconditions.sh
+      # The check runs `git remote update`, a read-only fetch that reaches the
+      # workspace origin through the engine broker (REQ-SECURITY-012), so the node
+      # declares `fetch_origin`; it never pushes.
+      capabilities:
+        fetch_origin: true
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.begin.output}"
+        source_branch: "${pipeline.source_branch}"
+        target_branch: "${pipeline.target_branch}"
+        mode: "${pipeline.mode}"
+        strategy: "${config.strategy}"
+
+    create_side_branch:
+      uuid: e0c139d8-3ee1-4fea-b417-c29b98c075b1
+      type: script
+      label: "Create Side Branch"
+      script: git-ops:nodes/optimize/scripts/create-side-branch.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.check_preconditions.output}"
+
+    capture_pre_tree:
+      uuid: 606d037b-c5c4-4f3d-bf0f-c210323d03fc
+      type: script
+      label: "Capture Pre-Optimization Tree"
+      script: git-ops:nodes/optimize/scripts/capture-pre-tree.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.create_side_branch.output}"
+
+    agent_analyze_plan:
+      uuid: f35bee76-5dda-4f89-8687-d800d567000f
+      type: agent
+      label: "Agent Analyze and Plan"
+      contract: optimize
+      model: sonnet
+      context: fresh
+      input:
+        pre_tree_and_commit_context: "${nodes.capture_pre_tree.output}"
+
+    reset_to_target:
+      uuid: 51bd456d-9e87-4963-b43b-678807d610ec
+      type: script
+      label: "Soft Reset to Target"
+      script: git-ops:nodes/optimize/scripts/reset-to-target.sh
+      outputs:
+        output: "stdout"
+      input:
+        # The plan the agent recorded, never the closing sentence it ends with.
+        # The script passes it on to execute_plan.
+        groups: "${nodes.agent_analyze_plan.groups}"
+
+    execute_plan:
+      uuid: 65d051a5-8ce2-4fd7-8eba-05d5ab932c81
+      type: script
+      label: "Execute Optimization Plan"
+      script: git-ops:nodes/optimize/scripts/execute-plan.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.reset_to_target.output}"
+
+    validate_commits:
+      uuid: 052166be-776a-4ac3-8250-1816785a6ccb
+      type: script
+      label: "Validate Commit Messages"
+      script: git-ops:nodes/optimize/scripts/validate-commits.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.execute_plan.output}"
+
+    verify_tree_integrity:
+      uuid: 71448b15-df66-4d2e-9623-619855630a73
+      type: script
+      label: "Verify Tree Integrity"
+      script: git-ops:nodes/optimize/scripts/verify-tree-integrity.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.validate_commits.output}"
+
+    route_approval:
+      uuid: ffdcd813-4450-4777-9908-bc6ea28080a9
+      type: script
+      label: "Route Approval"
+      # Deciding whether approval is required is a deterministic config-file
+      # check ("is optimize_approval_required true?"), so it is a plain script
+      # node, NOT an agent_router node. An agent_router node would delegate the check to the LLM,
+      # which is non-deterministic — the model may not reliably read the file and
+      # can pick either branch. The script reads .artalized/config.json in code
+      # and prints the branch key on its last stdout line. Both keys are named and
+      # there is no `default`: a script that breaks prints neither, and that must
+      # stop the run, not skip the approval.
+      script: git-ops:nodes/optimize/scripts/route-approval.sh
+      outputs:
+        mode: stdout
+        map:
+          "approval-needed": approval-needed
+          "auto": auto
+      input:
+        upstream_output: "${nodes.verify_tree_integrity.output}"
+
+    hitl_approval:
+      uuid: 5e46e6c5-708e-4381-b302-057cfafadb46
+      type: script
+      interactive: true
+      label: "Approval Gate"
+      # The gate's last stdout line is the human's answer. Route by it so the
+      # decision is ENFORCED: only the affirmative 'yes' reaches apply. Any
+      # other value — 'no', an invalid free-text answer, etc. — falls through to
+      # the `rejected` default and skips apply entirely (fail-safe: a rewrite is
+      # only applied on an explicit yes).
+      script: |
+        printf '{"prompt": "Approve applying the optimized history to the source branch? (yes/no):", "type": "choice", "choices": ["yes", "no"]}' > "$ARTALIZED_DIALOG_DIR/request.json"
+        until [ -f "$ARTALIZED_DIALOG_DIR/response.json" ]; do sleep 0.1; done
+        python3 -c "import json,os; f=os.environ['ARTALIZED_DIALOG_DIR']+'/response.json'; d=json.load(open(f)); os.unlink(f); print(d['response'])"
+      outputs:
+        mode: stdout
+        map:
+          "yes": approved
+        default: rejected
+      input:
+        upstream_output: "${nodes.route_approval.approval-needed}"
+
+    merge_approval:
+      uuid: b2b34950-b552-4739-a61c-c09022ad1fdc
+      type: merge
+      label: "Merge Approval"
+      # Apply proceeds only when approval was auto (not required) OR the human
+      # explicitly approved. A rejected/invalid answer never converges here.
+      converge:
+        - route_approval.auto
+        - hitl_approval.approved
+
+    apply_to_working:
+      uuid: 8add178f-cb52-4302-9a45-23e9b15d238c
+      type: script
+      label: "Apply to Working Branch"
+      script: git-ops:nodes/optimize/scripts/apply-to-working.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.merge_approval.output}"
+
+    cleanup_side_branch:
+      uuid: 5356c53d-2cd6-4ab8-841a-48e55120fc15
+      type: script
+      label: "Cleanup Side Branch"
+      script: git-ops:nodes/optimize/scripts/cleanup-side-branch.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.apply_to_working.output}"
+
+    summarize:
+      uuid: bac7c853-8200-49aa-b3a9-fc1d0ef0b279
+      type: script
+      label: "Summarize Optimization"
+      # Success-path terminal: synthesizes a human-readable summary of what the
+      # optimization did (source/target/mode, history before -> after, tree
+      # integrity, the new commit list, next-step force-push). Its stdout is the
+      # node's output, surfaced in the UI run monitor. Read-only on git; consumes
+      # and then deletes the shared optimize.state file.
+      script: git-ops:nodes/optimize/scripts/summarize.sh
+      input:
+        upstream_output: "${nodes.cleanup_side_branch.output}"
+
+    reject_cleanup:
+      uuid: 7c3e9a51-0b6d-4f28-9a4c-1e2d3f4a5b6c
+      type: script
+      label: "Discard on Rejection"
+      # The human declined (or gave a non-affirmative answer): apply is skipped.
+      # Discard the throwaway scratch worktree + side branch and end the run as
+      # a clean not-applied no-op — the source branch is left untouched.
+      script: git-ops:nodes/optimize/scripts/cleanup-side-branch.sh
+      input:
+        upstream_output: "${nodes.hitl_approval.rejected}"

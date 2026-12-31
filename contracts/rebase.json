@@ -1,0 +1,12 @@
+{
+  "name": "rebase",
+  "input": "conflict_context",
+  "output": {
+    "rebase_result": {
+      "type": "enum",
+      "values": ["clean", "conflicts"],
+      "description": "Outcome of the rebase attempt: 'clean' when it applied without conflicts, 'conflicts' when manual resolution is required."
+    }
+  },
+  "description": "Resolves a rebase that hit conflicts. Reads the conflicting branch state and produces the rebase outcome the routing node downstream consumes."
+}

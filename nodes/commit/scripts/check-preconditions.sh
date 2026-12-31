@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Copyright 2026 Dennis Logghe
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Pipeline node: check-preconditions.
+#
+# Covers everything before the staging, deterministically and without any human
+# prompt:
+#   - detects an in-progress interactive rebase (push is skipped later when set)
+#   - accepts an optional trigger-time target-branch input (arch-001): when
+#     supplied and different from the current checkout, switches to it BEFORE
+#     the mainline guard evaluates the checkout, so an explicit request to
+#     target the protected mainline branch is still guarded rather than
+#     bypassed. CLI invocation needs no equivalent knob — the shell's
+#     cwd/worktree already disambiguates the branch — so this only matters for
+#     UI-triggered runs, which have no other way to select a target branch.
+#   - detects the current branch and applies the DETERMINISTIC mainline guard:
+#     when the checkout is the protected mainline branch the guard routes by
+#     .artalized/config.json `mainline_commit_guard_fallback` to detach HEAD
+#     (`detach`, the default) or create a fresh work branch (`create-branch`), so
+#     a commit never lands on mainline unless the repository asks for it (`allow`)
+#   - detects pre-staged files and selects the staging strategy
+#     (`pre-staged` when something is already staged, else `stage-all`)
+#   - accepts an optional trigger-time commit-message wording input, persisting
+#     it for the agent node
+#   - ends the pipeline cleanly as a no-op when there is nothing to commit
+#
+# Stdin: JSON map {"message": "<optional wording>",
+#                  "target_branch": "<optional branch name>"} — the pipeline's
+#        external `inputs:` (REQ-PIPELINE-035), supplied by the caller at
+#        trigger time.
+# Stdout: the routing token on its own last line — one of:
+#         `has-changes` (proceed to stage/plan/commit) or `no-changes` (no-op).
+# Side effects: writes run state to the shared commit.state file. When
+#         `target_branch` is supplied it switches the caller's checkout to that
+#         branch. When the mainline guard fires with `create-branch` it creates
+#         and checks out a work branch; with `detach` it detaches HEAD. Both
+#         keep the commit off mainline.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=_commit-common.sh
+source "${SCRIPT_DIR}/_commit-common.sh"
+
+usage() {
+    cat <<'EOF' >&2
+Usage: check-preconditions.sh
+
+Reads a JSON map on stdin with optional `message` and `target_branch` fields
+and verifies all preconditions for the commit pipeline: rebase detection,
+an optional switch to the requested target branch, deterministic mainline
+guard, pre-staged detection, staging-strategy selection, and a clean no-op when
+there is nothing to commit. Prints `has-changes` or `no-changes` as the last
+stdout line. Exits non-zero on an unrecoverable error.
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
+
+INPUT=$(cat || true)
+
+MESSAGE=$(printf '%s' "${INPUT}" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+message = ""
+if raw.strip():
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            message = (data.get("message") or "").strip()
+    except (json.JSONDecodeError, ValueError):
+        message = ""
+print(message)
+' 2>/dev/null || true)
+
+TARGET_BRANCH_INPUT=$(printf '%s' "${INPUT}" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+target_branch = ""
+if raw.strip():
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            target_branch = (data.get("target_branch") or "").strip()
+    except (json.JSONDecodeError, ValueError):
+        target_branch = ""
+print(target_branch)
+' 2>/dev/null || true)
+
+# `HEAD` is what git calls the branch of a checkout that is on none.
+if [[ "${TARGET_BRANCH_INPUT}" == "HEAD" ]]; then
+    TARGET_BRANCH_INPUT=""
+fi
+
+# Rebase / detached-HEAD detection — both suppress the push step later.
+REBASE_IN_PROGRESS=$(rebase_in_progress)
+if [[ -z "${REBASE_IN_PROGRESS}" ]]; then
+    REBASE_IN_PROGRESS=0
+fi
+
+# Resolve the protected mainline branch and the current checkout.
+MAINLINE_BRANCH=$(python3 "${SCRIPT_DIR}/../../../scripts/mainline.py")
+CURRENT_BRANCH=$(git branch --show-current || true)
+
+# Optional trigger-time target branch (arch-001): switch the caller's checkout
+# to it BEFORE the mainline guard evaluates CURRENT_BRANCH, so an explicit
+# request to target the protected mainline branch is still guarded rather than
+# landing there directly.
+if [[ -n "${TARGET_BRANCH_INPUT}" && "${TARGET_BRANCH_INPUT}" != "${CURRENT_BRANCH}" ]]; then
+    if [[ "${REBASE_IN_PROGRESS}" -eq 1 ]]; then
+        echo "ERROR: cannot switch to target branch '${TARGET_BRANCH_INPUT}' while a rebase is in progress." >&2
+        exit 1
+    fi
+    if ! git checkout "${TARGET_BRANCH_INPUT}" >&2; then
+        echo "ERROR: target branch '${TARGET_BRANCH_INPUT}' does not exist locally or on origin." >&2
+        exit 1
+    fi
+    CURRENT_BRANCH="${TARGET_BRANCH_INPUT}"
+fi
+
+# Deterministic mainline guard: a commit must never land on the protected
+# mainline branch without human input being required. When the caller is on
+# mainline we route by config instead of prompting.
+# The first commit of a repository has nothing to protect and nothing to detach from.
+GUARD_ACTION="none"
+if git rev-parse --verify --quiet HEAD >/dev/null && [[ "${REBASE_IN_PROGRESS}" -eq 0 && -n "${CURRENT_BRANCH}" && "${CURRENT_BRANCH}" == "${MAINLINE_BRANCH}" ]]; then
+    FALLBACK=$(read_config_value "mainline_commit_guard_fallback" "detach")
+    case "${FALLBACK}" in
+        create-branch|create_branch)
+            WORK_BRANCH="work/commit-$(date +%Y%m%d-%H%M%S)"
+            git checkout -b "${WORK_BRANCH}" >&2
+            GUARD_ACTION="create-branch:${WORK_BRANCH}"
+            CURRENT_BRANCH="${WORK_BRANCH}"
+            echo "Mainline guard: was on protected '${MAINLINE_BRANCH}', created and switched to '${WORK_BRANCH}'." >&2
+            ;;
+        allow)
+            echo "Mainline guard: committing on '${MAINLINE_BRANCH}', which .artalized/config.json allows." >&2
+            ;;
+        detach|*)
+            git checkout --detach >&2
+            GUARD_ACTION="detach"
+            CURRENT_BRANCH=""
+            echo "Mainline guard: was on protected '${MAINLINE_BRANCH}', detached HEAD so the commit does not land on mainline." >&2
+            ;;
+    esac
+fi
+
+HEAD_DETACHED=$(head_detached)
+
+# Pre-staged detection drives the staging strategy: honour a caller who staged a
+# specific subset (pre-staged), otherwise stage everything (stage-all).
+if git diff --cached --quiet; then
+    STAGED_PRESENT=0
+    STAGING_STRATEGY="stage-all"
+else
+    STAGED_PRESENT=1
+    STAGING_STRATEGY="pre-staged"
+fi
+
+# Determine whether there is anything to commit at all. With pre-staged files
+# the scope is exactly the staged set; otherwise the scope is any modified or
+# untracked file in the working tree.
+if [[ "${STAGED_PRESENT}" -eq 1 ]]; then
+    HAS_CHANGES=1
+elif [[ -n "$(git status --porcelain)" ]]; then
+    HAS_CHANGES=1
+else
+    HAS_CHANGES=0
+fi
+
+STATE_FILE=$(commit_state_file)
+# Branch names are written with %q: the later nodes `source` this file.
+{
+    printf 'MAINLINE_BRANCH=%q\n' "${MAINLINE_BRANCH}"
+    printf 'CURRENT_BRANCH=%q\n' "${CURRENT_BRANCH}"
+    printf 'GUARD_ACTION=%s\n' "${GUARD_ACTION}"
+    printf 'REBASE_IN_PROGRESS=%s\n' "${REBASE_IN_PROGRESS}"
+    printf 'HEAD_DETACHED=%s\n' "${HEAD_DETACHED}"
+    printf 'STAGED_PRESENT=%s\n' "${STAGED_PRESENT}"
+    printf 'STAGING_STRATEGY=%s\n' "${STAGING_STRATEGY}"
+    printf 'HAS_CHANGES=%s\n' "${HAS_CHANGES}"
+    # The user-supplied wording may contain spaces, quotes, or newlines, so it is
+    # persisted %q-quoted — safe to re-source with `source "${STATE_FILE}"`.
+    printf 'USER_MESSAGE=%q\n' "${MESSAGE}"
+} >"${STATE_FILE}"
+
+if [[ "${HAS_CHANGES}" -eq 0 ]]; then
+    echo "No changes to commit — the pipeline ends cleanly as a no-op." >&2
+    echo "no-changes"
+    exit 0
+fi
+
+echo "Preconditions satisfied: branch='${CURRENT_BRANCH:-<detached>}', strategy='${STAGING_STRATEGY}', rebase=${REBASE_IN_PROGRESS}, detached=${HEAD_DETACHED}." >&2
+echo "has-changes"

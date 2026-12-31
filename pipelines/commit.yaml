@@ -1,0 +1,182 @@
+pipeline:
+  id: commit
+  pack: artalized/git-ops
+  description: Commit the working-tree changes as atomic conventional commits.
+  keywords:
+    - commit
+    - git commit
+    - commit changes
+
+  # The run parameters are declared as external inputs the caller supplies at
+  # trigger time (CLI/UI launch), NOT collected through a mid-run interactive
+  # prompt — this pipeline runs unattended end-to-end.
+  # `message_wording` is optional; when provided it is the primary basis for the
+  # agent's commit-message authorship, when empty the agent authors purely from
+  # its diff analysis. Referenced downstream as ${pipeline.message_wording}.
+  inputs:
+    message_wording:
+      type: text
+      label: "Optional commit-message wording (empty = author from diff analysis)"
+      source: external
+      default: ""
+
+  # REQ-UI-063: `branch` is declared relevant so the launch dialog shows a
+  # branch picker — generalizing what was a bespoke `inputs.target_branch`
+  # (`type: branch, source: external`) into the shared invocation-context
+  # declaration every pipeline can use. When provided, check_preconditions
+  # switches to it before the mainline guard evaluates the checkout
+  # (arch-001) — CLI invocation needs no equivalent knob since `ai`'s ambient
+  # facts (cwd/worktree/branch) already disambiguate the branch; when empty
+  # the current auto-detect behavior is unchanged (the engine seeds
+  # ${pipeline.branch} to "" absent any resolved invocation context, matching
+  # the prior `target_branch` default). Referenced downstream as
+  # ${pipeline.branch}.
+  context:
+    branch: relevant
+
+  # The only agent node, agent_plan, needs nothing ambient: its bundle states
+  # the Conventional Commits format, the staged files, wording and diff arrive
+  # through additional_context, and script nodes run every git command. Isolation
+  # keeps the workspace's and user's instruction files, plugins and MCP servers
+  # out of its turn, so no instruction_files or mcp_servers are declared.
+  agent_environment: isolated
+
+  nodes:
+    begin:
+      uuid: 3630bfa1-3a77-447b-804a-1eeb67f3eea9
+      type: start
+      run_lane: main
+
+    check_preconditions:
+      uuid: 1f9b98ed-76c6-473f-9341-8a708395c734
+      type: script
+      label: "Check Preconditions"
+      # Detects an in-progress interactive rebase, applies the
+      # deterministic mainline guard (detach / create-branch by config — never a
+      # prompt), detects pre-staged files and selects the staging strategy, and
+      # routes to the `no-changes` no-op channel when there is nothing to commit.
+      script: git-ops:nodes/commit/scripts/check-preconditions.sh
+      outputs:
+        mode: stdout
+        # Both signals are named and there is no `default`: a script that breaks
+        # prints neither, and that must fail the run, not end it as "no changes".
+        map:
+          "has-changes": proceed
+          "no-changes": noop
+      input:
+        upstream_output: "${nodes.begin.output}"
+        message: "${pipeline.message_wording}"
+        target_branch: "${pipeline.branch}"
+
+    noop_end:
+      uuid: d52a02f0-38a1-46cc-b219-4afb5b314c29
+      type: script
+      label: "No Changes (No-op)"
+      # Clean no-op terminal: reached only when there is nothing to commit. Emits
+      # a human-readable "nothing to commit" result to the run monitor.
+      script: git-ops:nodes/commit/scripts/noop-end.sh
+      input:
+        upstream_output: "${nodes.check_preconditions.noop}"
+
+    stage:
+      uuid: 23a93b1b-2e9e-43a8-b12d-0036c58c9ce2
+      type: script
+      label: "Apply Staging Strategy"
+      # Applies the selected staging strategy and gathers the authoritative staged
+      # file list + diff as the agent's analysis context.
+      script: git-ops:nodes/commit/scripts/stage.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.check_preconditions.proceed}"
+
+    agent_plan:
+      uuid: 16a5dc01-7a18-4878-bcf4-6da688d5830c
+      type: agent
+      label: "Agent Analyze and Plan"
+      # The only node that needs an AI: grouping and message
+      # authorship. Clusters the staged changes into atomic logical groups and
+      # authors one conventional-commit message per group, emitting a commit plan.
+      contract: commit
+      model: sonnet
+      context: fresh
+      # The staged file list, trigger-time wording and diff gathered by `stage`
+      # ARE the agent's analysis input — the JSON document its context.md tells it
+      # to expect. A `fresh` agent whose predecessor is a script node has no shared
+      # session carrying that output, and `upstream_output` alone is never surfaced
+      # to a real AI tool; the engine only injects an upstream node's output into
+      # the prompt through `additional_context`. Unlike optimize (whose agent
+      # rediscovers its scope by running git itself), this pipeline unstages in
+      # `stage` and hands the authoritative diff forward here, so without this
+      # injection the agent runs blind and cannot produce a grounded commit plan.
+      additional_context: "Analyze the following staged-change context (the JSON document described under \"Inputs\" above):\n${nodes.stage.output}"
+      input:
+        staged_files_and_diff_context: "${nodes.stage.output}"
+
+    execute_plan:
+      uuid: 3395f8f2-2567-46c9-9ed9-4f59f1375511
+      type: script
+      label: "Execute Commit Plan"
+      # Consumes the agent's plan and produces the atomic commits, isolating each
+      # group and handling pre-commit hooks (re-staging formatter-modified files
+      # and retrying).
+      script: git-ops:nodes/commit/scripts/execute-plan.sh
+      # Hooks such as pre-commit fetch their environments on first install; the
+      # request is still narrowed by operator policy (node_capabilities.convey).
+      capabilities:
+        network: true
+      outputs:
+        output: "stdout"
+      input:
+        # The plan the agent recorded, never the closing sentence it ends with.
+        groups: "${nodes.agent_plan.groups}"
+
+    validate_commits:
+      uuid: d1bbaabc-cac4-4593-9122-40b95832a14c
+      type: script
+      label: "Validate Commit Messages"
+      # Verifies every new commit message follows the conventional-commit format;
+      # fails the pipeline on any violation.
+      # Also decides whether these commits can be pushed, and to which branch: only
+      # now is that known, because the run may have left the main branch or made
+      # the first commit of a new repository.
+      script: git-ops:nodes/commit/scripts/validate-commits.sh
+      outputs:
+        can_push: {type: boolean}
+        branch: {type: string}
+      input:
+        upstream_output: "${nodes.execute_plan.output}"
+
+    push:
+      uuid: cdcc6436-8c87-4f5f-883e-e3764f5826bd
+      type: script
+      label: "Push to Upstream"
+      # Pushes to the configured upstream. Runs only when validate_commits found a
+      # branch and a remote it can push to.
+      script: git-ops:nodes/commit/scripts/push.sh
+      # The push reaches the workspace origin only through the git publish broker
+      # (REQ-SECURITY-012), which publishes exactly the branch declared here: the
+      # branch the run committed on.
+      capabilities:
+        publish_branch:
+          branch: "${nodes.validate_commits.branch}"
+      outputs:
+        output: "stdout"
+      input:
+        branch:
+          from: "${nodes.validate_commits.branch}"
+          when: "nodes.validate_commits.can_push == true"
+
+    summarize:
+      uuid: 13356841-561a-4dc7-875a-8771bb5262b9
+      type: script
+      label: "Summarize Commits"
+      # Success-path terminal: synthesizes a human-readable result (committed
+      # short-SHAs, messages, file counts, push disposition) persisted to the node
+      # output and surfaced in the UI run monitor.
+      script: git-ops:nodes/commit/scripts/summarize.sh
+      input:
+        branch: "${nodes.validate_commits.branch}"
+        # Empty when the push was skipped; the branch above still comes in, so the
+        # summary runs either way.
+        push: "${nodes.push.output}"

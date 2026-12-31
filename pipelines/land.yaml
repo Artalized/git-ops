@@ -1,0 +1,149 @@
+# Supervised integration of a branch into its derived parent.
+#
+# The graph is ordered: resolve and dry-run, run the repository's test suite,
+# collect the commits and the diff, let an AI node review them, then gate on
+# the review's confidence. The gate is pack-owned rather than engine-owned --
+# the engine parses a confidence_threshold but evaluates nothing -- so the
+# routing node compares the reviewed confidence against the threshold carried in
+# the pack's own configuration and picks the autonomous or the escalated path.
+# The `approval` input overrides that choice: always ask, or never.
+#
+# No git write happens before the gate has routed, which is what leaves the
+# repository's branches unchanged while a human-in-the-loop request is
+# outstanding. The push node sits only on the escalated path: a script node runs
+# under a deny-by-default sandbox with no network grant, so a remote write is
+# never taken unattended.
+#
+# Each node references exactly one upstream, because a `${nodes.<id>.<key>}`
+# reference is an activation edge: the engine enqueues every consumer of a node
+# the moment that node completes, so a second reference to an earlier node would
+# start the consumer ahead of its place in the graph. What a later node needs
+# from the precheck it re-derives instead, from the trigger's own `branch_id`
+# and the pipeline's `direction` -- pipeline-scoped references, which create no
+# edge at all.
+
+pipeline:
+  id: land
+  pack: artalized/git-ops
+  user_invocable: true
+  description: 'Integrate a branch into its derived parent: dry run, tests, AI review, and a human decision when confidence is low.'
+  keywords:
+    - integrate branch
+    - merge branch
+    - land branch
+
+  variables:
+    direction: integrate
+
+  inputs:
+    branch_id:
+      type: branch
+      label: "Branch to integrate into its derived parent"
+      source: external
+    approval:
+      type: choice
+      label: "When to ask for approval"
+      source: external
+      default: "when_unsure"
+      choices:
+        - when_unsure
+        - always
+        - never
+
+  nodes:
+    begin:
+      uuid: 59ac84cc-aa33-4169-b212-c50da9490c71
+      type: start
+      run_lane: branch-ops
+
+    precheck:
+      prefab: git-ops:precheck
+      uuid: c0a5c377-2cdc-4871-b709-bf00a65a896a
+      input:
+        upstream_output: "${nodes.begin.output}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    tests:
+      prefab: git-ops:run-tests
+      uuid: 1c33c0a3-9011-41f5-8374-e7e2f63706eb
+      input:
+        plan: "${nodes.precheck.plan}"
+
+    tests_failed:
+      prefab: git-ops:abort
+      uuid: e527566d-18bd-4bed-bf45-bb697a4240e7
+      label: "Test suite failed"
+      input:
+        reason: "${nodes.tests.failed}"
+
+    changes:
+      prefab: git-ops:describe-change
+      uuid: b70c47bb-969f-4e9b-bfa4-74581efc5203
+      input:
+        upstream_output: "${nodes.tests.passed}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    # No tools on purpose: the review judges the text it gets, and text in the
+    # repository cannot make it do anything else.
+    review:
+      uuid: 9d35be39-30e7-4515-a651-84fdcd89fdf0
+      type: agent
+      label: "AI review"
+      contract: branch-review
+      tools: []
+      interpolate_inputs: true
+      input:
+        changes: "${nodes.changes.changes}"
+
+    gate:
+      prefab: git-ops:confidence-gate
+      uuid: 30cab6b7-6e36-4a1e-b8e9-bed15b385924
+      input:
+        review: "${nodes.review.output}"
+        approval: "${pipeline.approval}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    integrate_autonomous:
+      prefab: git-ops:apply-integration
+      uuid: 3bb66ab5-63ef-479a-8815-30429d9a3817
+      label: "Integrate (autonomous)"
+      input:
+        gate: "${nodes.gate.autonomous}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    escalate:
+      prefab: git-ops:escalate
+      uuid: 337abafc-eb02-4f94-91ff-81dd33baebf7
+      input:
+        gate: "${nodes.gate.escalate}"
+        approval: "${pipeline.approval}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    integrate_supervised:
+      prefab: git-ops:apply-integration
+      uuid: 847e75a1-a0a8-4fe0-8414-619da2561236
+      label: "Integrate (human approved)"
+      input:
+        gate: "${nodes.escalate.proceed}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    push:
+      prefab: git-ops:push
+      uuid: 1ab68c2a-673e-4501-a96b-8807b6e346f9
+      input:
+        upstream_output: "${nodes.integrate_supervised.output}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    aborted:
+      prefab: git-ops:abort
+      uuid: ae748368-d8d5-48bd-8d70-c23b49d53dda
+      label: "Aborted by the human response"
+      input:
+        reason: "${nodes.escalate.abort}"

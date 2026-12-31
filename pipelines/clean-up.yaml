@@ -1,0 +1,34 @@
+# Deletes local branches whose work is already in their parent.
+#
+# One node judges and deletes, because a judgement made earlier in the graph
+# could be out of date by the time a branch goes. There is no review and no
+# human turn: the caller names the branches, and each deletion is reported with
+# the command that undoes it.
+
+pipeline:
+  id: clean-up
+  pack: artalized/git-ops
+  user_invocable: true
+  description: 'Delete local branches that are already merged. Branches with other work, open in a worktree, or long-lived are kept.'
+  keywords:
+    - clean up branches
+    - delete merged branches
+
+  inputs:
+    branches:
+      type: text
+      label: "Branches to delete, separated by spaces"
+      source: external
+
+  nodes:
+    begin:
+      uuid: 9d2277fb-b195-49c0-a9ec-af12e1332ba4
+      type: start
+      run_lane: branch-ops
+
+    delete_merged:
+      prefab: git-ops:delete-merged
+      uuid: 303b76ec-4aa4-453c-98e9-eaca7ae20211
+      input:
+        upstream_output: "${nodes.begin.output}"
+        branches: "${pipeline.branches}"

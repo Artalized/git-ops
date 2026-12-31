@@ -1,0 +1,17 @@
+# Suspend the run on a human-in-the-loop request carrying its decision options.
+#
+# The node speaks the engine's dialog-file protocol: it writes a request
+# carrying the prompt and the choices, blocks until the response arrives, and
+# routes the run on the answer. Nothing in the repository has been written when
+# the request goes out, so the branches stay unchanged while it is outstanding
+# and no silent rollback is ever needed.
+
+type: script
+interactive: true
+label: "Human decision required"
+script: git-ops:nodes/escalate/scripts/escalate.py
+outputs:
+  mode: stdout
+  map:
+    proceed: proceed
+    abort: abort

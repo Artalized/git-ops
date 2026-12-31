@@ -1,0 +1,14 @@
+# Real wiring for the `land` pipeline.
+#
+# The AI review node declares the `branch-review` contract and never names an
+# implementation; this file resolves it to the pack's own node bundle. Without
+# it the engine fails startup validation with "Binding file missing for pipeline
+# 'land'" and the pipeline refuses to start rather than running the node
+# unbound.
+
+binding:
+  pipeline: land
+  profile: default
+  ai_tool: claude
+  resolve:
+    branch-review: git-ops:branch-review

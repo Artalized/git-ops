@@ -1,0 +1,20 @@
+name: branch-review
+description: >
+  Scripted stand-in for the branch-review agent node. Reports a confidence above
+  the pack's default threshold so a mock-profile run takes the autonomous path
+  with no human turn, which is what the autonomous acceptance case asserts.
+stdout_delay_ms: 10
+stdout:
+  - "Reviewing the resolved integration..."
+  - '{"confidence": "0.95", "summary": "Mock review: the change is routine and covered by the suite; no blocking findings."}'
+branches:
+  - default: true
+    steps:
+      - tool: write_output
+        args:
+          name: "confidence"
+          value: "0.95"
+      - tool: write_output
+        args:
+          name: "summary"
+          value: "Mock review: the change is routine and covered by the suite; no blocking findings."

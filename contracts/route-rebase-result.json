@@ -1,0 +1,11 @@
+{
+  "name": "route-rebase-result",
+  "input": "rebase_attempt_context",
+  "output": {
+    "branch_key": {
+      "type": "string"
+    }
+  },
+  "description": "Logic-node contract for rebase — reads the upstream rebase attempt status and routes to the 'clean' branch when the rebase applied without conflicts, otherwise to the 'conflicts' branch.",
+  "tools": []
+}

@@ -1,0 +1,13 @@
+# Escalation wiring for the `update` pipeline.
+#
+# Identical to the mock profile except that the review reports a confidence
+# below the pack's threshold, so a run on this profile always reaches the
+# interactive node. It exists to make the escalated path drivable without an LLM
+# and without contriving a merge conflict.
+
+binding:
+  pipeline: update
+  profile: escalate
+  ai_tool: artalized-mock-agent
+  resolve:
+    branch-review: mock:branch-review-low-confidence

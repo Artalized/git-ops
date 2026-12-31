@@ -1,0 +1,10 @@
+# Collect what the AI review judges: the commits, the diff and the test situation.
+#
+# The review has no tools, so what this node writes is all that it sees.
+
+type: script
+label: "Collect the changes"
+script: git-ops:nodes/describe-change/scripts/describe-change.py
+outputs:
+  changes:
+    type: string

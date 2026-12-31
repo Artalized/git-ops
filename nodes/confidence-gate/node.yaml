@@ -1,0 +1,14 @@
+# Compare the reviewed confidence against the pack's configured threshold.
+#
+# The gate is pack-owned on purpose: the engine parses a confidence_threshold
+# but evaluates nothing against it, so a pipeline that asserted an engine-side
+# gate would assert a mechanism the platform does not implement.
+
+type: script
+label: "Confidence gate"
+script: git-ops:nodes/confidence-gate/scripts/confidence-gate.py
+outputs:
+  mode: stdout
+  map:
+    autonomous: autonomous
+    escalate: escalate

@@ -1,0 +1,5 @@
+# Delete the named branches that are merged, after judging each one again.
+
+type: script
+label: "Delete merged branches"
+script: git-ops:nodes/delete-merged/scripts/delete-merged.py

@@ -1,0 +1,14 @@
+{
+  "source_branch": {
+    "type": "string",
+    "required": true,
+    "description": "Name of the branch to rebase. Sourced from hitl-source-branch.output."
+  },
+  "target_branch": {
+    "type": "string",
+    "required": false,
+    "default_from": ".artalized/config.json#mainline_branch",
+    "fallback": "master",
+    "description": "Target branch to rebase onto. Sourced from hitl-target-branch.output; falls back to .artalized/config.json mainline_branch, then the repository's main branch."
+  }
+}

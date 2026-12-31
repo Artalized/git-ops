@@ -1,0 +1,23 @@
+{
+  "name": "integrate",
+  "input": "briefing",
+  "output": {
+    "summary": {
+      "type": "string",
+      "description": "What was repaired and how, or why no change is stated, in a few sentences."
+    },
+    "edits": {
+      "type": "list",
+      "description": "Replacements in place, each {path, old, new}; old occurs exactly once."
+    },
+    "write": {
+      "type": "list",
+      "description": "Files to write whole, each {path, content}."
+    },
+    "remove_files": {
+      "type": "string",
+      "description": "Newline-separated paths the repaired result must not contain; empty when none."
+    }
+  },
+  "description": "Repairs one branch's merge in the integration worktree: a conflict, or a clean merge that fails the tests. A script checks the result afterwards."
+}

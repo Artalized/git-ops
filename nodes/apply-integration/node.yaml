@@ -1,0 +1,11 @@
+# Perform the resolved integration against the workspace repository's local refs.
+#
+# The strategy is never accepted from the caller: it is the one the pack's
+# topology configuration derives for the branch's type, which is the same rule
+# the rendered graph labels the edge with.
+
+type: script
+label: "Integrate"
+script: git-ops:nodes/apply-integration/scripts/apply-integration.py
+outputs:
+  output: stdout

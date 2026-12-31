@@ -1,0 +1,16 @@
+{
+  "name": "optimize",
+  "input": "pre_tree_and_commit_context",
+  "output": {
+    "mode": {
+      "type": "enum",
+      "values": ["default", "2-pass"],
+      "description": "Optimization mode echoed back from the upstream context: 'default' (single-pass) or '2-pass'."
+    },
+    "groups": {
+      "type": "list",
+      "description": "Ordered list of commit groups, each an object with a conventional-commit 'message' string and a 'files' array of paths. The downstream execute-plan.sh script iterates this list, running 'git add <files>' + 'git commit -m <message>' per entry."
+    }
+  },
+  "description": "Analyzes the commits on the source branch and produces an optimization plan that groups related changes into semantic conventional commits. Reads the pre-optimization tree hash and branch state from the environment; outputs the plan JSON (mode + groups) for the execute-plan.sh node."
+}

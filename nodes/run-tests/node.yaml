@@ -1,0 +1,14 @@
+# Run the repository's test suite as the pack configuration names it.
+#
+# The exit status is routed rather than raised: a failing suite is a decision
+# the graph takes (it aborts the run on its own node), not an engine-level
+# script error.
+
+type: script
+label: "Run the repository test suite"
+script: git-ops:nodes/run-tests/scripts/run-tests.py
+outputs:
+  mode: return_code
+  map:
+    success: passed
+    failure: failed

@@ -1,0 +1,7 @@
+{
+  "briefing": {
+    "type": "string",
+    "required": true,
+    "description": "Path of the file that states the problem: the conflicting files or the failing test output, and the commits of both sides. Written by the merge step."
+  }
+}

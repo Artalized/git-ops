@@ -1,0 +1,134 @@
+# Supervised update of a branch from its derived parent.
+#
+# The graph is the integrate graph with the direction reversed: the parent is
+# the source and the branch is the target. Every node is the same pack-owned
+# prefab, referenced rather than restated, so a change to a git node is observed
+# by both pipelines without editing either -- including the single-upstream
+# wiring the engine's activation rule requires, documented on the integrate
+# pipeline.
+
+pipeline:
+  id: update
+  pack: artalized/git-ops
+  user_invocable: true
+  description: 'Update a branch from its derived parent: dry run, tests, AI review, and a human decision when confidence is low.'
+  keywords:
+    - update branch
+    - sync with parent
+    - bring branch up to date
+
+  variables:
+    direction: update
+
+  inputs:
+    branch_id:
+      type: branch
+      label: "Branch to update from its derived parent"
+      source: external
+    approval:
+      type: choice
+      label: "When to ask for approval"
+      source: external
+      default: "when_unsure"
+      choices:
+        - when_unsure
+        - always
+        - never
+
+  nodes:
+    begin:
+      uuid: 08b542d0-454c-442a-b97f-2ed03d6b28f6
+      type: start
+      run_lane: branch-ops
+
+    precheck:
+      prefab: git-ops:precheck
+      uuid: 880eca63-0e11-482c-b133-377fae078776
+      input:
+        upstream_output: "${nodes.begin.output}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    tests:
+      prefab: git-ops:run-tests
+      uuid: bbccd033-2917-4214-a29a-de5d75ded744
+      input:
+        plan: "${nodes.precheck.plan}"
+
+    tests_failed:
+      prefab: git-ops:abort
+      uuid: e99a3d74-1651-4808-8f20-7fc257b3f921
+      label: "Test suite failed"
+      input:
+        reason: "${nodes.tests.failed}"
+
+    changes:
+      prefab: git-ops:describe-change
+      uuid: 297d195d-78b1-435a-89c9-9266e5bb14e7
+      input:
+        upstream_output: "${nodes.tests.passed}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    # No tools on purpose: the review judges the text it gets, and text in the
+    # repository cannot make it do anything else.
+    review:
+      uuid: 4b22d3d5-c6c1-44e5-8ade-420ad9900e87
+      type: agent
+      label: "AI review"
+      contract: branch-review
+      tools: []
+      interpolate_inputs: true
+      input:
+        changes: "${nodes.changes.changes}"
+
+    gate:
+      prefab: git-ops:confidence-gate
+      uuid: 25c0cfa4-ae2d-4ccc-944a-8108049a0210
+      input:
+        review: "${nodes.review.output}"
+        approval: "${pipeline.approval}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    integrate_autonomous:
+      prefab: git-ops:apply-integration
+      uuid: e7e490de-c9aa-48ef-a600-a9ba91dee4d8
+      label: "Update (autonomous)"
+      input:
+        gate: "${nodes.gate.autonomous}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    escalate:
+      prefab: git-ops:escalate
+      uuid: a6ca6a01-8770-4f4a-b7fa-f7385c48efb4
+      input:
+        gate: "${nodes.gate.escalate}"
+        approval: "${pipeline.approval}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    integrate_supervised:
+      prefab: git-ops:apply-integration
+      uuid: 8f897892-6d45-4b73-a706-ec2ab50fca82
+      label: "Update (human approved)"
+      input:
+        gate: "${nodes.escalate.proceed}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    push:
+      prefab: git-ops:push
+      uuid: 47a780b3-f4c6-4190-99ef-a250ef8a7e78
+      input:
+        upstream_output: "${nodes.integrate_supervised.output}"
+        branch_id: "${pipeline.branch_id}"
+        direction: "${pipeline.direction}"
+
+    aborted:
+      prefab: git-ops:abort
+      uuid: 44655aea-b86f-4dec-a5fd-3a0c2e58bedb
+      label: "Aborted by the human response"
+      input:
+        reason: "${nodes.escalate.abort}"

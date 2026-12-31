@@ -1,0 +1,1118 @@
+# Copyright 2026 Dennis Logghe
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The write path's node scripts, driven against a real fixture repository.
+
+Every node is spawned exactly as the engine spawns it -- a real subprocess with
+its resolved inputs in the file the engine names -- so what is covered here is the behaviour the
+platform gets, not a re-implementation of it. No server and no Artalized
+checkout is involved.
+"""
+
+import contextlib
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import fixture_repository
+import pytest
+
+PACK_ROOT = Path(__file__).resolve().parents[1]
+
+CLEAN_TASK = "task/clean-widget"
+CONFLICTING_TASK = "task/login-form"
+MILESTONE = "milestone/v2-auth"
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    """A workspace whose root is itself the repository the pack reads."""
+    return fixture_repository.build(tmp_path / "workspace")
+
+
+def node(name: str, script: str) -> Path:
+    """Return the path of one node script as the engine would spawn it."""
+    return PACK_ROOT / "nodes" / name / "scripts" / script
+
+
+def run_node(
+    script: Path,
+    workspace: Path,
+    payload: dict[str, Any],
+    environment: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Spawn one node script in *workspace* with *payload* as its input file."""
+    with tempfile.TemporaryDirectory() as scratch:
+        input_file = Path(scratch) / "input.json"
+        input_file.write_text(json.dumps(payload))
+        inherited = os.environ if environment is None else environment
+        return subprocess.run(
+            [str(script)],
+            cwd=str(workspace),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**inherited, "ARTALIZED_INPUT_FILE": str(input_file)},
+        )
+
+
+def precheck(workspace: Path, branch: str, direction: str) -> dict[str, Any]:
+    """Return the precheck node's typed outputs for one branch and direction."""
+    with tempfile.TemporaryDirectory() as scratch:
+        output_file = Path(scratch) / "output.json"
+        completed = run_node(
+            node("precheck", "precheck.py"),
+            workspace,
+            {"branch_id": branch, "direction": direction},
+            {**os.environ, "ARTALIZED_OUTPUT_FILE": str(output_file)},
+        )
+        assert completed.returncode == 0, completed.stderr
+        return json.loads(output_file.read_text())
+
+
+def head_of(workspace: Path, branch: str) -> str:
+    """Return the commit *branch* points at."""
+    return subprocess.run(
+        ["git", "-C", str(workspace), "rev-parse", branch],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def checked_out(workspace: Path) -> str:
+    """Return the branch the workspace has checked out."""
+    return subprocess.run(
+        ["git", "-C", str(workspace), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def write_override(workspace: Path, override: dict[str, Any]) -> None:
+    """Write the workspace's pack-configuration override."""
+    directory = workspace / ".artalized"
+    directory.mkdir(exist_ok=True)
+    (directory / "branch-ops.json").write_text(json.dumps(override))
+
+
+@pytest.fixture
+def repository(workspace: Path) -> Path:
+    """The fixture repository, carrying both a clean and a conflicting task."""
+    fixture_repository.add_clean_task(workspace)
+    return workspace
+
+
+def test_precheck_resolves_the_integration_from_topology(repository: Path) -> None:
+    outputs = precheck(repository, CLEAN_TASK, "integrate")
+    plan = json.loads(outputs["plan"])
+    assert plan["parent"] == MILESTONE
+    assert plan["strategy"] == "squash"
+    assert (plan["source"], plan["target"]) == (CLEAN_TASK, MILESTONE)
+    assert plan["operation"] == "squash"
+
+
+def test_precheck_reverses_source_and_target_for_an_update(repository: Path) -> None:
+    plan = json.loads(precheck(repository, CLEAN_TASK, "update")["plan"])
+    assert (plan["source"], plan["target"]) == (MILESTONE, CLEAN_TASK)
+    # An update never squashes: it would rewrite history the branch shares.
+    assert plan["operation"] == "merge"
+
+
+def refused_precheck(workspace: Path, branch: str, direction: str) -> str:
+    """Return what the precheck says when it refuses."""
+    completed = run_node(
+        node("precheck", "precheck.py"), workspace, derived_inputs(branch, direction)
+    )
+    assert completed.returncode == 1, completed.stdout
+    return completed.stderr
+
+
+def add_worktree(workspace: Path, branch: str) -> Path:
+    """Open *branch* in a linked worktree inside the workspace."""
+    directory = workspace / ".worktrees" / branch.replace("/", "-")
+    fixture_repository.git(workspace, "worktree", "add", "--quiet", str(directory), branch)
+    return directory
+
+
+def test_precheck_refuses_a_conflict_and_names_the_file(repository: Path) -> None:
+    message = refused_precheck(repository, CONFLICTING_TASK, "integrate")
+    assert f"{CONFLICTING_TASK} and {MILESTONE} conflict in history.txt" in message
+
+
+def test_precheck_refuses_uncommitted_changes_in_the_worktree_it_would_write(repository: Path) -> None:
+    worktree = add_worktree(repository, CLEAN_TASK)
+    (worktree / "history.txt").write_text("uncommitted\n")
+    message = refused_precheck(repository, CLEAN_TASK, "update")
+    assert "uncommitted changes" in message
+    assert str(worktree) in message
+
+
+def test_precheck_refuses_a_worktree_that_is_gone(repository: Path) -> None:
+    shutil.rmtree(add_worktree(repository, CLEAN_TASK))
+    assert "git worktree prune" in refused_precheck(repository, CLEAN_TASK, "update")
+
+
+def test_precheck_writes_nothing_to_the_repository(repository: Path) -> None:
+    before = head_of(repository, MILESTONE)
+    refused_precheck(repository, CONFLICTING_TASK, "integrate")
+    assert head_of(repository, MILESTONE) == before
+
+
+@pytest.mark.parametrize(
+    "branch, direction",
+    [("task/does-not-exist", "integrate"), ("master", "integrate"), (CLEAN_TASK, "sideways")],
+)
+def test_precheck_fails_on_an_unresolvable_operation(repository: Path, branch: str, direction: str) -> None:
+    completed = run_node(
+        node("precheck", "precheck.py"),
+        repository,
+        {"branch_id": branch, "direction": direction},
+    )
+    assert completed.returncode == 1
+    assert "precheck:" in completed.stderr
+
+
+def test_run_tests_passes_when_no_suite_is_configured(repository: Path) -> None:
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    completed = run_node(node("run-tests", "run-tests.py"), repository, {"plan": plan})
+    assert completed.returncode == 0
+    assert "no test suite is configured" in completed.stdout
+
+
+def test_run_tests_runs_the_configured_command(repository: Path) -> None:
+    write_override(repository, {"testCommand": "echo suite-ran"})
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    completed = run_node(node("run-tests", "run-tests.py"), repository, {"plan": plan})
+    assert completed.returncode == 0
+    assert "suite-ran" in completed.stdout
+
+
+def test_run_tests_reports_a_failing_suite(repository: Path) -> None:
+    write_override(repository, {"testCommand": "exit 3"})
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    completed = run_node(node("run-tests", "run-tests.py"), repository, {"plan": plan})
+    assert completed.returncode == 3
+
+
+def described_change(workspace: Path, branch: str, direction: str) -> str:
+    """Return the text that the review would get."""
+    with tempfile.TemporaryDirectory() as scratch:
+        output_file = Path(scratch) / "output.json"
+        completed = run_node(
+            node("describe-change", "describe-change.py"),
+            workspace,
+            {"branch_id": branch, "direction": direction},
+            {**os.environ, "ARTALIZED_OUTPUT_FILE": str(output_file)},
+        )
+        assert completed.returncode == 0, completed.stderr
+        return json.loads(output_file.read_text())["changes"]
+
+
+def test_the_review_gets_the_commits_and_the_diff(repository: Path) -> None:
+    text = described_change(repository, CLEAN_TASK, "integrate")
+    assert "integrate task/clean-widget -> milestone/v2-auth" in text
+    assert "Widget scaffold (Fixture Author)" in text
+    assert "+Widget states" in text
+    assert "No test suite is configured" in text
+    assert "Milestone notes" not in text
+
+
+def test_a_branch_named_like_a_folder_is_described(repository: Path) -> None:
+    (repository / CLEAN_TASK).mkdir(parents=True)
+    text = described_change(repository, CLEAN_TASK, "integrate")
+    assert "+Widget states" in text
+
+
+def test_an_update_describes_what_the_parent_brings(repository: Path) -> None:
+    write_override(repository, {"testCommand": "true"})
+    text = described_change(repository, CLEAN_TASK, "update")
+    assert "+Milestone notes" in text
+    assert "+Widget states" not in text
+    assert "test suite passed" in text
+
+
+def test_files_that_both_branches_changed_are_named(repository: Path) -> None:
+    text = described_change(repository, CONFLICTING_TASK, "update")
+    assert "Files that task/login-form changed too (1)\n\n- history.txt" in text
+
+
+def test_a_diff_that_is_too_large_names_the_files_it_leaves_out(repository: Path) -> None:
+    git_output(repository, "checkout", "--quiet", CLEAN_TASK)
+    (repository / "a large file.txt").write_text("generated line\n" * 20_000)
+    (repository / "latin.txt").write_bytes(b"caf\xe9\n")
+    git_output(repository, "add", ".")
+    git_output(repository, "commit", "--quiet", "--message", "Add files")
+    text = described_change(repository, CLEAN_TASK, "integrate")
+    assert "too large (1)\n\n- a large file.txt" in text
+    assert "generated line" not in text
+    assert "+Widget states" in text
+    assert "+caf" in text
+
+
+def test_the_description_fits_in_one_command_line_argument(repository: Path) -> None:
+    git_output(repository, "checkout", "--quiet", CLEAN_TASK)
+    for number in range(400):
+        (repository / f"{number:03}-{'é' * 100}.txt").write_text("é" * 500 + "\n")
+    git_output(repository, "add", ".")
+    git_output(repository, "commit", "--quiet", "--message", "Add many files")
+    text = described_change(repository, CLEAN_TASK, "integrate")
+    assert "Files changed (401)" in text
+    assert "- and 3" in text
+    # Linux allows 128 KiB; the instructions around this text need some of it.
+    assert len(text.encode()) < 105_000
+
+
+def derived_inputs(branch: str, direction: str) -> dict[str, Any]:
+    """Return the inputs every node past the precheck is handed by the pipeline."""
+    return {"branch_id": branch, "direction": direction}
+
+
+@pytest.mark.parametrize(
+    "branch, payload_extra, expected",
+    [
+        (CLEAN_TASK, {"confidence": "0.95"}, "autonomous"),
+        (CLEAN_TASK, {"confidence": "0.80"}, "autonomous"),
+        (CLEAN_TASK, {"confidence": "0.42"}, "escalate"),
+        (CLEAN_TASK, {"confidence": "0.42", "approval": "when_unsure"}, "escalate"),
+        (CLEAN_TASK, {"confidence": "0.99", "approval": "always"}, "escalate"),
+        (CLEAN_TASK, {"confidence": "0.42", "approval": "never"}, "autonomous"),
+        (CLEAN_TASK, {"review": "not json at all", "approval": "never"}, "autonomous"),
+        (CLEAN_TASK, {"confidence": ""}, "escalate"),
+        (CLEAN_TASK, {"review": '{"confidence": "0.91", "summary": "fine"}'}, "autonomous"),
+        (CLEAN_TASK, {"review": '{"confidence": "0.11", "summary": "risky"}'}, "escalate"),
+        (CLEAN_TASK, {"review": "not json at all"}, "escalate"),
+        # An agent's output channel is its transcript: the review is the last
+        # object in it, whatever it said on the way there.
+        (CLEAN_TASK, {"review": 'Reviewing...\n{"confidence": "0.93", "summary": "ok"}\n'}, "autonomous"),
+        (CLEAN_TASK, {"review": '{"confidence": "0.99"} then {"confidence": "0.20"}'}, "escalate"),
+        (CLEAN_TASK, {}, "escalate"),
+    ],
+)
+def test_confidence_gate_routes_on_threshold_and_approval(repository: Path, branch: str, payload_extra: dict[str, Any], expected: str) -> None:
+    payload = derived_inputs(branch, "integrate")
+    payload.update(payload_extra)
+    completed = run_node(node("confidence-gate", "confidence-gate.py"), repository, payload)
+    assert completed.returncode == 0
+    assert completed.stdout.strip().splitlines()[-1] == expected
+
+
+@pytest.mark.parametrize("approval", ["when_unsure", "always", "never"])
+def test_confidence_gate_never_passes_a_conflict_on(repository: Path, approval: str) -> None:
+    payload = {**derived_inputs(CONFLICTING_TASK, "integrate"), "confidence": "0.99", "approval": approval}
+    completed = run_node(node("confidence-gate", "confidence-gate.py"), repository, payload)
+    assert completed.returncode == 1
+    assert "conflict" in completed.stderr
+
+
+def test_confidence_gate_refuses_an_unknown_approval_mode(repository: Path) -> None:
+    payload = {**derived_inputs(CLEAN_TASK, "integrate"), "confidence": "0.99", "approval": "sometimes"}
+    completed = run_node(node("confidence-gate", "confidence-gate.py"), repository, payload)
+    assert completed.returncode == 1
+    assert "sometimes" in completed.stderr
+
+
+def test_confidence_gate_derives_the_plan_without_the_prechecks_output(repository: Path) -> None:
+    payload = derived_inputs(CLEAN_TASK, "integrate")
+    payload["confidence"] = "0.95"
+    completed = run_node(node("confidence-gate", "confidence-gate.py"), repository, payload)
+    assert completed.returncode == 0
+    assert f"integrate {CLEAN_TASK} -> {MILESTONE} as squash" in completed.stdout
+
+
+def test_confidence_gate_fails_on_an_unresolvable_operation(repository: Path) -> None:
+    completed = run_node(
+        node("confidence-gate", "confidence-gate.py"),
+        repository,
+        derived_inputs("task/does-not-exist", "integrate"),
+    )
+    assert completed.returncode == 1
+    assert "does not exist" in completed.stderr
+
+
+def test_confidence_gate_honours_the_workspace_threshold(repository: Path) -> None:
+    write_override(repository, {"confidenceThreshold": 0.3})
+    payload = derived_inputs(CLEAN_TASK, "integrate")
+    payload["confidence"] = "0.42"
+    completed = run_node(node("confidence-gate", "confidence-gate.py"), repository, payload)
+    assert completed.stdout.strip().splitlines()[-1] == "autonomous"
+
+
+def test_integrate_squashes_the_task_onto_its_milestone(repository: Path) -> None:
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    before_milestone = head_of(repository, MILESTONE)
+    before_task = head_of(repository, CLEAN_TASK)
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, MILESTONE) != before_milestone
+    # A squash lands exactly one commit and leaves the task branch alone.
+    assert head_of(repository, CLEAN_TASK) == before_task
+    assert checked_out(repository) == "master"
+    landed = subprocess.run(
+        ["git", "-C", str(repository), "rev-list", "--count", f"{before_milestone}..{MILESTONE}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert landed == "1"
+
+
+def test_integrate_updates_the_task_from_its_milestone(repository: Path) -> None:
+    plan = precheck(repository, CLEAN_TASK, "update")["plan"]
+    before = head_of(repository, CLEAN_TASK)
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, CLEAN_TASK) != before
+    behind = subprocess.run(
+        ["git", "-C", str(repository), "rev-list", "--count", f"{CLEAN_TASK}..{MILESTONE}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert behind == "0"
+
+
+def test_integrate_fails_and_restores_the_checkout_on_a_conflict(repository: Path) -> None:
+    before = head_of(repository, MILESTONE)
+
+    completed = run_node(
+        node("apply-integration", "apply-integration.py"),
+        repository,
+        {"gate": "proceed", **derived_inputs(CONFLICTING_TASK, "integrate")},
+    )
+
+    assert completed.returncode == 1
+    assert head_of(repository, MILESTONE) == before
+    assert checked_out(repository) == "master"
+    assert not (repository / ".git" / "MERGE_HEAD").exists()
+
+
+def test_integrate_derives_the_plan_from_the_trigger_inputs(repository: Path) -> None:
+    before = head_of(repository, MILESTONE)
+
+    completed = run_node(
+        node("apply-integration", "apply-integration.py"),
+        repository,
+        {"gate": "autonomous", **derived_inputs(CLEAN_TASK, "integrate")},
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, MILESTONE) != before
+
+
+def test_integrate_ignores_untracked_files(repository: Path) -> None:
+    """An Artalized workspace always carries an untracked `.artalized/`."""
+    (repository / ".artalized").mkdir(exist_ok=True)
+    (repository / ".artalized" / "marker.json").write_text("{}")
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_integrate_refuses_a_dirty_worktree(repository: Path) -> None:
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    (repository / "history.txt").write_text("uncommitted\n")
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 1
+    assert "uncommitted changes" in completed.stderr
+
+
+def test_integrate_failure_keeps_untracked_workspace_files(repository: Path) -> None:
+    """The failure path unwinds tracked state only.
+
+    An Artalized workspace carries an untracked `.artalized/` -- the engine's own
+    execution context for the very run that is failing -- and the operator may
+    carry untracked work beside it. The clean check admits both, so the recovery
+    must not erase them.
+    """
+    (repository / ".artalized").mkdir(exist_ok=True)
+    (repository / ".artalized" / "state.db").write_text("engine state")
+    (repository / "scratch-notes.md").write_text("untracked user work")
+
+    completed = integrate(repository, CONFLICTING_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert (repository / ".artalized" / "state.db").read_text() == "engine state"
+    assert (repository / "scratch-notes.md").read_text() == "untracked user work"
+
+
+def set_task_strategy(workspace: Path, strategy: str) -> None:
+    """Override the workspace's topology so a task integrates by *strategy*.
+
+    The packaged rules declare no rebase type, so the strategy is reachable only
+    through a workspace override -- which is exactly how an operator reaches it.
+    """
+    packaged = json.loads((PACK_ROOT / "scripts" / "topology.json").read_text())
+    for entry in packaged["types"]:
+        if entry["id"] == "task":
+            entry["strategy"] = strategy
+    write_override(workspace, {"types": packaged["types"]})
+
+
+def write_hook(repository: Path, name: str, body: str) -> None:
+    """Install one git hook in *repository*, executable as git requires."""
+    hook = repository / ".git" / "hooks" / name
+    hook.write_text(f"#!/bin/sh\n{body}\n")
+    hook.chmod(0o755)
+
+
+def test_integrate_rebases_the_task_and_fast_forwards_its_milestone(repository: Path) -> None:
+    set_task_strategy(repository, "rebase")
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    assert json.loads(plan)["operation"] == "rebase"
+    before_milestone = head_of(repository, MILESTONE)
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 0, completed.stderr
+    # A rebase integrate lands as a fast-forward: the milestone ends at the task.
+    assert head_of(repository, MILESTONE) == head_of(repository, CLEAN_TASK)
+    assert head_of(repository, MILESTONE) != before_milestone
+    assert checked_out(repository) == "master"
+
+
+def test_integrate_restores_the_source_branch_when_the_rebase_cannot_land(repository: Path) -> None:
+    """A rebase integrate is all-or-nothing, as the node's failure contract says.
+
+    The hook moves the milestone the moment the rebase completes -- the race a
+    concurrent push or watch produces -- so the fast-forward that follows is
+    refused after the source branch has already been rewritten.
+    """
+    set_task_strategy(repository, "rebase")
+    write_hook(
+        repository,
+        "post-rewrite",
+        f'moved=$(git commit-tree "{MILESTONE}^{{tree}}" -p {MILESTONE} -m "concurrent move")\n'
+        f"git update-ref refs/heads/{MILESTONE} \"$moved\"",
+    )
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    before_task = head_of(repository, CLEAN_TASK)
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 1
+    assert head_of(repository, CLEAN_TASK) == before_task
+    assert checked_out(repository) == "master"
+
+
+def test_integrate_names_the_branch_it_could_not_restore(repository: Path) -> None:
+    """A recovery that does not land is reported as such, not as a plain failure.
+
+    The `reference-transaction` hook rejects exactly the update that puts the
+    rewritten source back, so the fast-forward fails (as above) and the restore
+    fails after it. The run must not report only 'the integration failed' while
+    the caller's branch is left durably rewritten.
+    """
+    set_task_strategy(repository, "rebase")
+    before_task = head_of(repository, CLEAN_TASK)
+    write_hook(
+        repository,
+        "post-rewrite",
+        f'moved=$(git commit-tree "{MILESTONE}^{{tree}}" -p {MILESTONE} -m "concurrent move")\n'
+        f"git update-ref refs/heads/{MILESTONE} \"$moved\"",
+    )
+    write_hook(
+        repository,
+        "reference-transaction",
+        'test "$1" = prepared || exit 0\n'
+        "while read -r old new ref; do\n"
+        f'  if [ "$ref" = "refs/heads/{CLEAN_TASK}" ] && [ "$new" = "{before_task}" ]; then\n'
+        "    exit 1\n"
+        "  fi\n"
+        "done\n",
+    )
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 1
+    assert "could not be restored" in completed.stderr
+    assert CLEAN_TASK in completed.stderr
+    assert before_task in completed.stderr
+    # The branch really is left rewritten -- which is why it had to be named.
+    assert head_of(repository, CLEAN_TASK) != before_task
+
+
+def test_integrate_restores_the_branch_even_when_the_checkout_cannot_land(repository: Path) -> None:
+    """A recovery step that fails does not cancel the steps beside it.
+
+    The hook moves the milestone (refusing the fast-forward, as above) and also
+    deletes the branch the run was found on, so the recovery's checkout cannot
+    land. The rewritten source branch must still be put back -- nothing prevented
+    it -- and the operator must be told where the workspace was left.
+    """
+    set_task_strategy(repository, "rebase")
+    before_task = head_of(repository, CLEAN_TASK)
+    write_hook(
+        repository,
+        "post-rewrite",
+        f'moved=$(git commit-tree "{MILESTONE}^{{tree}}" -p {MILESTONE} -m "concurrent move")\n'
+        f'git update-ref refs/heads/{MILESTONE} "$moved"\n'
+        "git update-ref -d refs/heads/master",
+    )
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 1
+    assert "could not be restored" in completed.stderr
+    assert "expected 'master'" in completed.stderr
+    # The branch restore was attempted regardless, and it landed.
+    assert head_of(repository, CLEAN_TASK) == before_task
+
+
+def test_integrate_reports_a_lock_path_it_cannot_open(repository: Path) -> None:
+    """An unopenable lock path is a pack-level error, never a traceback."""
+    write_lock_path(repository).mkdir()
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 1
+    assert "Traceback" not in completed.stderr
+    assert "the workspace write lock could not be opened" in completed.stderr
+
+
+def write_lock_path(repository: Path) -> Path:
+    """Return the workspace's supervised-write lock file."""
+    return repository / ".git" / "branch-ops-write.lock"
+
+
+@contextlib.contextmanager
+def hold_write_lock(repository: Path, record: str | None) -> Iterator[None]:
+    """Hold the workspace write lock the way a running write node holds it.
+
+    *record* is the lock file's content while it is held, so a test can drive the
+    exact window in which a holder exists but has written nothing yet.
+    """
+    descriptor = os.open(write_lock_path(repository), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(descriptor, 0)
+        if record is not None:
+            os.write(descriptor, record.encode("utf-8"))
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def write_lock_is_held(repository: Path) -> bool:
+    """Report whether some process holds the workspace write lock right now."""
+    path = write_lock_path(repository)
+    if not path.is_file():
+        return False
+    descriptor = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(descriptor)
+    return False
+
+
+def test_a_second_supervised_write_refuses_while_another_holds_the_workspace(repository: Path) -> None:
+    """Two runs against one working tree serialize; the second refuses outright.
+
+    The engine's run lane does not exclude them -- it is keyed per pipeline, so
+    an integrate run and an update run are concurrent by ordinary use -- so the
+    exclusion is the pack's own. The hook holds the first run inside its write
+    long enough for the second to arrive while it is in flight.
+    """
+    write_hook(repository, "pre-commit", "sleep 3")
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    before_milestone = head_of(repository, MILESTONE)
+    holder: dict[str, subprocess.CompletedProcess] = {}
+
+    def drive() -> None:
+        holder["completed"] = run_node(
+            node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"}
+        )
+
+    worker = threading.Thread(target=drive)
+    worker.start()
+    deadline = time.time() + 10
+    while not write_lock_is_held(repository) and time.time() < deadline:
+        time.sleep(0.02)
+    assert write_lock_is_held(repository), "the first write took no workspace lock"
+
+    second = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert second.returncode == 1
+    assert "another supervised write is in progress" in second.stderr
+    worker.join(timeout=30)
+    assert holder["completed"].returncode == 0, holder["completed"].stderr
+    # The refused run wrote nothing: only the holder's single squash landed.
+    landed = subprocess.run(
+        ["git", "-C", str(repository), "rev-list", "--count", f"{before_milestone}..{MILESTONE}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert landed == "1"
+    assert not write_lock_is_held(repository)
+
+
+def test_a_stale_write_lock_does_not_wedge_the_workspace(repository: Path) -> None:
+    """A node killed mid-write leaves its lock file behind; the next writer takes it.
+
+    The lock is the advisory lock on the descriptor, which the kernel drops when
+    the holder dies, so a leftover file naming a long-gone process is not a
+    holder at all -- there is no liveness heuristic to consult.
+    """
+    write_lock_path(repository).write_text(json.dumps({"pid": 2 ** 30, "description": "a killed run"}))
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    before_milestone = head_of(repository, MILESTONE)
+
+    completed = run_node(node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"})
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, MILESTONE) != before_milestone
+    assert not write_lock_is_held(repository)
+
+
+@pytest.mark.parametrize("record", [None, '{"pid": 1', '{"pid": 1, "description": "a live run"}'])
+def test_a_holder_that_recorded_nothing_yet_still_excludes_the_next_write(
+    repository: Path, record: str | None
+) -> None:
+    """A held lock excludes, whatever its file happens to contain at the time.
+
+    A holder writes its record after it has been granted the lock, so there is a
+    window in which the lock is held and the file is empty or half-written.
+    Ownership is never inferred from that content: an unreadable record costs the
+    refusal its detail, never the exclusion.
+    """
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    before_milestone = head_of(repository, MILESTONE)
+
+    with hold_write_lock(repository, record):
+        completed = run_node(
+            node("apply-integration", "apply-integration.py"), repository, {"plan": plan, "gate": "autonomous"}
+        )
+
+    assert completed.returncode == 1
+    assert "another supervised write is in progress" in completed.stderr
+    assert head_of(repository, MILESTONE) == before_milestone
+
+
+def integrate(workspace: Path, branch: str, direction: str) -> subprocess.CompletedProcess:
+    """Run the integrate node as the pipeline does."""
+    return run_node(
+        node("apply-integration", "apply-integration.py"),
+        workspace,
+        {"gate": "autonomous", **derived_inputs(branch, direction)},
+    )
+
+
+def git_output(directory: Path, *arguments: str) -> str:
+    """Return what one git command prints in *directory*."""
+    return subprocess.run(
+        ["git", "-C", str(directory), *arguments], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("strategy", ["merge", "rebase"])
+def test_update_writes_a_branch_where_its_worktree_is(repository: Path, strategy: str) -> None:
+    set_task_strategy(repository, strategy)
+    worktree = add_worktree(repository, CLEAN_TASK)
+    # The main checkout takes no part, so work in progress there may stay.
+    (repository / "history.txt").write_text("work in progress\n")
+
+    completed = integrate(repository, CLEAN_TASK, "update")
+
+    assert completed.returncode == 0, completed.stderr
+    assert git_output(repository, "rev-list", "--count", f"{CLEAN_TASK}..{MILESTONE}") == "0"
+    assert checked_out(worktree) == CLEAN_TASK
+    assert (worktree / "milestone.txt").is_file()
+    assert git_output(worktree, "status", "--porcelain") == ""
+    assert checked_out(repository) == "master"
+    assert (repository / "history.txt").read_text() == "work in progress\n"
+
+
+@pytest.mark.parametrize("strategy", ["squash", "merge", "rebase"])
+@pytest.mark.parametrize("opened", [(CLEAN_TASK,), (MILESTONE,), (CLEAN_TASK, MILESTONE)])
+def test_integrate_writes_branches_where_their_worktrees_are(repository: Path, strategy: str, opened: tuple[str, ...]) -> None:
+    set_task_strategy(repository, strategy)
+    worktrees = {branch: add_worktree(repository, branch) for branch in opened}
+    before = head_of(repository, MILESTONE)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, MILESTONE) != before
+    assert git_output(repository, "show", f"{MILESTONE}:widget.txt")
+    assert checked_out(repository) == "master"
+    for branch, worktree in worktrees.items():
+        assert checked_out(worktree) == branch
+        assert git_output(worktree, "status", "--porcelain") == ""
+
+
+def test_a_failed_write_in_a_worktree_is_undone_there_only(repository: Path) -> None:
+    worktree = add_worktree(repository, CONFLICTING_TASK)
+    (repository / "history.txt").write_text("work in progress\n")
+    before = head_of(repository, CONFLICTING_TASK)
+
+    completed = integrate(repository, CONFLICTING_TASK, "update")
+
+    assert completed.returncode == 1
+    assert head_of(repository, CONFLICTING_TASK) == before
+    assert git_output(worktree, "status", "--porcelain") == ""
+    assert (repository / "history.txt").read_text() == "work in progress\n"
+
+
+def test_a_source_rebased_in_a_worktree_is_put_back_when_the_target_fails(repository: Path) -> None:
+    set_task_strategy(repository, "rebase")
+    worktree = add_worktree(repository, CLEAN_TASK)
+    before = head_of(repository, CLEAN_TASK)
+    # An untracked file in the way of the fast-forward, which git will not overwrite.
+    (add_worktree(repository, MILESTONE) / "widget.txt").write_text("mine\n")
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert head_of(repository, CLEAN_TASK) == before
+    assert git_output(worktree, "status", "--porcelain") == ""
+
+
+def test_escalate_raises_a_request_and_leaves_the_branches_alone(repository: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dialog = tmp_path / "dialog"
+    dialog.mkdir()
+    before = head_of(repository, MILESTONE)
+
+    result: dict[str, subprocess.CompletedProcess] = {}
+
+    def drive() -> None:
+        result["completed"] = run_node(
+            node("escalate", "escalate.py"),
+            repository,
+            {"gate": "escalate", "approval": "always", **derived_inputs(CLEAN_TASK, "integrate")},
+            environment={"PATH": "/usr/bin:/bin", "ARTALIZED_DIALOG_DIR": str(dialog)},
+        )
+
+    worker = threading.Thread(target=drive)
+    worker.start()
+
+    request_file = dialog / "request.json"
+    deadline = time.time() + 10
+    while not request_file.is_file() and time.time() < deadline:
+        time.sleep(0.05)
+    assert request_file.is_file(), "the node raised no human-in-the-loop request"
+    request = json.loads(request_file.read_text())
+    assert request["type"] == "choice"
+    assert request["choices"] == ["proceed", "abort"]
+    assert "ask for approval every time" in request["prompt"]
+    # The request is outstanding and nothing has been written.
+    assert worker.is_alive()
+    assert head_of(repository, MILESTONE) == before
+
+    (dialog / "response.json").write_text(json.dumps({"response": "abort"}))
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert result["completed"].returncode == 0
+    assert result["completed"].stdout.strip().splitlines()[-1] == "abort"
+    assert head_of(repository, MILESTONE) == before
+
+
+def test_escalate_routes_the_proceed_answer(repository: Path, tmp_path: Path) -> None:
+    dialog = tmp_path / "dialog"
+    dialog.mkdir()
+    result: dict[str, subprocess.CompletedProcess] = {}
+
+    def drive() -> None:
+        result["completed"] = run_node(
+            node("escalate", "escalate.py"),
+            repository,
+            {"gate": "escalate", **derived_inputs(CLEAN_TASK, "integrate")},
+            environment={"PATH": "/usr/bin:/bin", "ARTALIZED_DIALOG_DIR": str(dialog)},
+        )
+
+    worker = threading.Thread(target=drive)
+    worker.start()
+    deadline = time.time() + 10
+    while not (dialog / "request.json").is_file() and time.time() < deadline:
+        time.sleep(0.05)
+    prompt = json.loads((dialog / "request.json").read_text())["prompt"]
+    assert "did not clear the pack's configured threshold" in prompt
+    (dialog / "response.json").write_text(json.dumps({"response": "proceed"}))
+    worker.join(timeout=10)
+
+    assert result["completed"].stdout.strip().splitlines()[-1] == "proceed"
+    # The engine deletes nothing; the node consumes its own response file.
+    assert not (dialog / "response.json").exists()
+
+
+def test_escalate_without_a_dialog_channel_fails(repository: Path) -> None:
+    completed = run_node(
+        node("escalate", "escalate.py"),
+        repository,
+        derived_inputs(CLEAN_TASK, "integrate"),
+        environment={"PATH": "/usr/bin:/bin"},
+    )
+    assert completed.returncode == 1
+    assert "interactive" in completed.stderr
+
+
+def test_push_reports_that_publishing_is_not_enabled(repository: Path) -> None:
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+    assert completed.returncode == 0
+    assert "not enabled" in completed.stdout
+
+
+def test_push_reports_a_missing_remote(repository: Path) -> None:
+    write_override(repository, {"publishEnabled": True})
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+    assert completed.returncode == 0
+    assert "no remote named 'origin'" in completed.stdout
+
+
+def test_push_reports_contention_rather_than_failing_the_landed_integration(
+    repository: Path, tmp_path: Path
+) -> None:
+    """Contention after the write landed is reported, never presented as a failure.
+
+    The integrate node has already landed the write by the time this node runs,
+    so failing the run here would have the client roll its optimistic state back
+    over a write that did happen.
+    """
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+    subprocess.run(
+        ["git", "-C", str(repository), "remote", "add", "origin", str(remote)],
+        capture_output=True,
+        check=True,
+    )
+    write_override(repository, {"publishEnabled": True})
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    with hold_write_lock(repository, '{"pid": 1, "description": "another write"}'):
+        completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+
+    assert completed.returncode == 0, completed.stderr
+    assert "the integration stays on local refs" in completed.stdout
+    assert "another supervised write is in progress" in completed.stdout
+
+
+def test_push_publishes_the_ref_it_resolved_under_the_lock(repository: Path, tmp_path: Path) -> None:
+    """The sha read under the lock is what lands on the remote."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+    subprocess.run(
+        ["git", "-C", str(repository), "remote", "add", "origin", str(remote)],
+        capture_output=True,
+        check=True,
+    )
+    write_override(repository, {"publishEnabled": True})
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(remote, MILESTONE) == head_of(repository, MILESTONE)
+    # The slot is released before the network round trip, never held across it.
+    assert not write_lock_is_held(repository)
+
+
+def publishing_repository(repository: Path, remote: Path) -> None:
+    """Give *repository* an enabled publish against the bare *remote*."""
+    subprocess.run(["git", "init", "--bare", str(remote)], capture_output=True, check=True)
+    subprocess.run(
+        ["git", "-C", str(repository), "remote", "add", "origin", str(remote)],
+        capture_output=True,
+        check=True,
+    )
+    write_override(repository, {"publishEnabled": True})
+
+
+def test_push_reports_a_remote_that_rejects_the_publish(repository: Path, tmp_path: Path) -> None:
+    """A refused publish is reported, never failed.
+
+    The integration has already landed on local refs by the time this node runs,
+    so a run failed here would have the client roll its optimistic state back
+    over a write that did happen -- the harm the reported outcome exists to
+    avoid, reached through the ordinary door of a remote that refuses.
+    """
+    remote = tmp_path / "remote.git"
+    publishing_repository(repository, remote)
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'refused by policy' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+
+    assert completed.returncode == 0, completed.stderr
+    assert "rejected" in completed.stdout
+    assert "the integration stays on local refs" in completed.stdout
+
+
+def test_push_reports_a_remote_that_is_ahead_of_the_resolved_sha(
+    repository: Path, tmp_path: Path
+) -> None:
+    """A non-fast-forward rejection is reported too, after one re-resolved retry.
+
+    The sha is read under the write slot and published with the slot released, so
+    a supervised run that lands in that interval leaves this one publishing a
+    stale sha. The retry covers that race; a remote genuinely ahead is refused
+    both times and is then reported rather than failed.
+    """
+    remote = tmp_path / "remote.git"
+    publishing_repository(repository, remote)
+    moved = subprocess.run(
+        [
+            "git", "-C", str(repository), "commit-tree", f"{MILESTONE}^{{tree}}",
+            "-p", MILESTONE, "-m", "the remote moved ahead",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repository), "push", str(remote), f"{moved}:refs/heads/{MILESTONE}"],
+        capture_output=True,
+        check=True,
+    )
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+
+    assert completed.returncode == 0, completed.stderr
+    assert "rejected" in completed.stdout
+    assert head_of(remote, MILESTONE) == moved
+
+
+def test_push_outside_a_git_repository_claims_nothing_about_the_integration(tmp_path: Path) -> None:
+    """A workspace the node cannot read is not a successful un-published integration.
+
+    The node never observed a ref, so it must not report the integration as
+    sitting on local refs -- a claim it has no evidence for.
+    """
+    workspace = tmp_path / "not-a-repository"
+    workspace.mkdir()
+    write_override(workspace, {"publishEnabled": True})
+
+    completed = run_node(
+        node("push", "push.py"), workspace, {"plan": {"target": MILESTONE}}
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert "the publish could not be attempted" in completed.stdout
+    assert "the integration stays on local refs" not in completed.stdout
+
+
+def test_push_reports_a_lock_path_it_cannot_open(repository: Path, tmp_path: Path) -> None:
+    """An unopenable lock path is reported as a pack-level error, not a traceback."""
+    remote = tmp_path / "remote.git"
+    publishing_repository(repository, remote)
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    write_lock_path(repository).mkdir()
+
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert "the workspace write lock could not be opened" in completed.stdout
+    assert "the integration stays on local refs" not in completed.stdout
+
+
+def test_push_reports_a_configuration_it_cannot_read(repository: Path, tmp_path: Path) -> None:
+    """An unreadable pack configuration is reported, never a traceback.
+
+    The node's never-fails contract covers every read it makes, not only the
+    ones guarded when it was written -- failing here would have the client roll
+    its optimistic state back over an integration that did land.
+    """
+    remote = tmp_path / "remote.git"
+    publishing_repository(repository, remote)
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    (repository / ".artalized" / "branch-ops.json").write_text("{ this is not json")
+
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert "the publish could not be attempted" in completed.stdout
+    assert "the integration stays on local refs" not in completed.stdout
+
+
+def test_push_re_resolves_and_republishes_after_a_refused_publish(
+    repository: Path, tmp_path: Path
+) -> None:
+    """The retry re-reads the ref rather than republishing the stale sha.
+
+    The sha is resolved under the write slot and published with the slot
+    released, so a supervised run landing in that interval leaves this one
+    publishing a sha the remote refuses. The remote here refuses exactly once
+    and advances the workspace ref as it does, so only a re-resolved second
+    attempt can publish what the workspace now holds.
+    """
+    remote = tmp_path / "remote.git"
+    publishing_repository(repository, remote)
+    advanced = subprocess.run(
+        [
+            "git", "-C", str(repository), "commit-tree", f"{MILESTONE}^{{tree}}",
+            "-p", MILESTONE, "-m", "a supervised write landed in the interval",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    marker = tmp_path / "refused-once"
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text(
+        "#!/bin/sh\n"
+        f"if [ -f '{marker}' ]; then exit 0; fi\n"
+        f"touch '{marker}'\n"
+        "unset GIT_DIR GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY "
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES\n"
+        f"git -C '{repository}' update-ref refs/heads/{MILESTONE} {advanced}\n"
+        "echo 'refused: non-fast-forward' >&2\n"
+        "exit 1\n"
+    )
+    hook.chmod(0o755)
+    plan = precheck(repository, CLEAN_TASK, "integrate")["plan"]
+
+    completed = run_node(node("push", "push.py"), repository, {"plan": plan})
+
+    assert completed.returncode == 0, completed.stderr
+    assert marker.exists(), "the first publish was never refused"
+    assert "published to" in completed.stdout
+    assert advanced[:7] in completed.stdout
+    assert head_of(remote, MILESTONE) == advanced
+
+
+def test_abort_ends_the_run_as_failed(repository: Path) -> None:
+    completed = run_node(node("abort", "abort.py"), repository, {"reason": "the suite failed"})
+    assert completed.returncode == 1
+    assert "the suite failed" in completed.stderr

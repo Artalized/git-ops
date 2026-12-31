@@ -1,0 +1,162 @@
+pipeline:
+  id: rebase
+  pack: artalized/git-ops
+  description: Rebase a branch onto its target branch and clean up the commits.
+  keywords:
+    - rebase
+    - git rebase
+    - update branch
+
+  # REQ-PIPELINE-035: the run parameters are declared as external inputs the
+  # caller supplies at trigger time (CLI/UI launch), not collected through
+  # mid-run interactive prompts. `source_branch` is required and selects the
+  # branch the run rebases; `target_branch` is optional and defaults to the
+  # config mainline. Referenced downstream as ${pipeline.<input_id>}.
+  inputs:
+    source_branch:
+      type: branch
+      label: "Source branch to rebase"
+      source: external
+    target_branch:
+      type: branch
+      label: "Target branch to rebase onto (empty = the main branch)"
+      source: external
+      default: ""
+
+  nodes:
+    begin:
+      uuid: 16d74e85-095c-480c-b0d1-a2017f66d03e
+      type: start
+      run_lane: main
+
+    check_preconditions:
+      uuid: e88e16a4-a41d-4bc3-a62f-ded22f4eb206
+      type: script
+      label: "Check Preconditions"
+      script: git-ops:nodes/rebase/scripts/check-preconditions.sh
+      # The check runs `git remote update`, a read-only fetch that reaches the
+      # workspace origin through the engine broker (REQ-SECURITY-012), so the node
+      # declares `fetch_origin`; it never pushes.
+      capabilities:
+        fetch_origin: true
+      # `directory` is the checkout that holds the branch: the workspace, or the linked worktree
+      # the branch is open in. Every later node works there.
+      outputs:
+        output: "stdout"
+        source_branch: {type: string}
+        target_branch: {type: string}
+        directory: {type: string}
+      input:
+        upstream_output: "${nodes.begin.output}"
+        source_branch: "${pipeline.source_branch}"
+        target_branch: "${pipeline.target_branch}"
+
+    create_temp_branch:
+      uuid: 18955345-bf1d-427d-9cd9-83881a1dbd39
+      type: script
+      label: "Create Temp Branch"
+      script: git-ops:nodes/rebase/scripts/create-temp-branch.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.check_preconditions.output}"
+        directory: "${nodes.check_preconditions.directory}"
+
+    attempt_rebase:
+      uuid: a73991dd-d22c-4029-9973-eadc9888fbdf
+      type: script
+      label: "Attempt Rebase"
+      script: git-ops:nodes/rebase/scripts/attempt-rebase.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.create_temp_branch.output}"
+        directory: "${nodes.check_preconditions.directory}"
+        target_branch: "${nodes.check_preconditions.target_branch}"
+
+    route_rebase_result:
+      uuid: 1a00adef-9be5-4185-a986-2570d41f7478
+      type: agent_router
+      label: "Route Rebase Result"
+      contract: route-rebase-result
+      additional_context: "Read the JSON input from the upstream script. If the 'status' field equals 'clean', output exactly 'clean'. If the 'status' field equals 'conflicts', output exactly 'conflicts'."
+      input:
+        rebase_attempt_context: "${nodes.attempt_rebase.output}"
+
+    agent_rebase:
+      uuid: 7542a43f-58cb-4202-a2ba-8646f7c6fd4d
+      type: agent
+      label: "Agent Rebase"
+      contract: rebase
+      model: sonnet
+      context: fresh
+      working_directory: "${nodes.check_preconditions.directory}"
+      input:
+        conflict_context: "${nodes.route_rebase_result.conflicts}"
+        target_branch: "${nodes.check_preconditions.target_branch}"
+
+    merge_rebase_paths:
+      uuid: fe180f6c-1c1b-4354-b8bb-3233ae692fec
+      type: merge
+      label: "Merge Rebase Paths"
+      converge:
+        - route_rebase_result.clean
+        - agent_rebase.output
+
+    apply_to_working:
+      uuid: d3d6d7d6-2b03-4fed-83c4-7ed693c69c3a
+      type: script
+      label: "Apply to Working Branch"
+      script: git-ops:nodes/rebase/scripts/apply-to-working.sh
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.merge_rebase_paths.output}"
+        directory: "${nodes.check_preconditions.directory}"
+
+    route_push_approval:
+      uuid: babee26d-0652-4371-8561-6d5eda585a3c
+      type: agent_router
+      label: "Route Push Approval"
+      contract: route-push-approval
+      additional_context: "Check whether push approval is required. Read the file .artalized/config.json. If the key 'push_approval_required' is present and set to true, output exactly 'approval-needed'. Otherwise, output exactly 'auto'."
+      input:
+        applied_working_context: "${nodes.apply_to_working.output}"
+
+    hitl_push_approval:
+      uuid: 397dbdfb-c050-442b-aef1-d003518c0156
+      type: script
+      interactive: true
+      label: "Push Approval Gate"
+      script: |
+        printf '{"prompt": "Approve force-push to remote? (yes/no):", "type": "choice", "choices": ["yes", "no"]}' > "$ARTALIZED_DIALOG_DIR/request.json"
+        until [ -f "$ARTALIZED_DIALOG_DIR/response.json" ]; do sleep 0.1; done
+        python3 -c "import json,os; f=os.environ['ARTALIZED_DIALOG_DIR']+'/response.json'; d=json.load(open(f)); os.unlink(f); print(d['response'])"
+      outputs:
+        output: "stdout"
+      input:
+        upstream_output: "${nodes.route_push_approval.approval-needed}"
+
+    merge_push_approval:
+      uuid: bddcb8b3-cfd4-40e5-8b4f-d5d430d49d59
+      type: merge
+      label: "Merge Push Approval"
+      converge:
+        - route_push_approval.auto
+        - hitl_push_approval.output
+
+    push_to_remote:
+      uuid: 48ebaafa-31dd-42c2-806d-c1b76477e40f
+      type: script
+      label: "Push to Remote"
+      script: git-ops:nodes/rebase/scripts/push-to-remote.sh
+      # The force-with-lease push reaches the workspace origin only through the
+      # git publish broker (REQ-SECURITY-012), which publishes exactly the
+      # declared branch; the force form is subject to operator policy.
+      capabilities:
+        publish_branch:
+          branch: "${pipeline.source_branch}"
+          force: true
+      input:
+        upstream_output: "${nodes.merge_push_approval.output}"
+        source_branch: "${nodes.check_preconditions.source_branch}"

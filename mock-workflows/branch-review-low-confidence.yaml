@@ -1,0 +1,20 @@
+name: branch-review-low-confidence
+description: >
+  Scripted stand-in for the branch-review agent node that reports a confidence
+  below the pack's default threshold, so a run bound to it escalates to the
+  human-in-the-loop node. Selected through the `escalate` binding profile.
+stdout_delay_ms: 10
+stdout:
+  - "Reviewing the resolved integration..."
+  - '{"confidence": "0.10", "summary": "Mock review: the change touches migration state with no covering test; a human should decide."}'
+branches:
+  - default: true
+    steps:
+      - tool: write_output
+        args:
+          name: "confidence"
+          value: "0.10"
+      - tool: write_output
+        args:
+          name: "summary"
+          value: "Mock review: the change touches migration state with no covering test; a human should decide."

@@ -1,0 +1,193 @@
+# git-ops
+
+Git automation pipelines for [Artalized](https://github.com/Artalized/artalized). This pack is developed and released on its own
+schedule, independently of the platform, and installs into a workspace as a signed pack artifact.
+
+| Pipeline | What it does |
+| --- | --- |
+| `commit` | Groups the working-tree changes into atomic conventional commits and pushes them. |
+| `rebase` | Rebases a branch onto its target, with an agent resolving conflicts. A branch that is open in a worktree inside the project is rebased in that worktree. |
+| `optimize` | Rewrites a branch's history into clean conventional commits, verifying the tree is unchanged. |
+| `land` | Lands one branch in its parent branch, after a dry run, your tests and an AI review. |
+| `update` | Brings the parent's commits into one branch, with the same checks. |
+| `clean-up` | Deletes local branches whose work is already in their parent branch. |
+| `integrate` | Merges several branches into a target one at a time, testing after each merge. |
+
+Run one by its name, for example `ai commit`, or as `git-ops:commit` when another pack has a
+pipeline of the same name.
+
+## Committing
+
+`ai commit` runs without questions. If you staged something, only that is committed, also when it
+is one part of a file; otherwise all your changes are. An agent sorts them into separate commits
+and writes the messages; scripts make the commits, check the messages and push.
+
+Nothing is committed on your main branch by accident. When you are on it, the commits are made
+beside the branch and are not pushed, and the summary shows the command that puts them on a new
+branch. The main branch is `mainline_branch` in `.artalized/config.json`. Without that setting it is
+`main` or `master`, or else the default branch of `origin`. `rebase` and `optimize` use the same
+rule for their target. To commit and push on the main branch itself, set this:
+
+```json
+{"mainline_commit_guard_fallback": "allow"}
+```
+
+The steps run in Artalized's sandbox, which holds none of your logins. The engine pushes for them over
+SSH, with your own SSH setup. When `origin` is an `https` address, `commit` makes the commits and
+prints the push command for you, and `integrate` does the same after you approved the result. `rebase`
+and `optimize` fetch first, so they stop and name the address.
+
+## Landing and updating a branch
+
+`land` and `update` find the parent branch and the merge strategy from rules, so you only
+name the branch. They stop before the tests and the review when the write is not possible: on a
+conflict, on uncommitted changes, or when a worktree is out of reach. A branch that is open in a
+worktree inside the project is written there. The result stays on your local branches.
+
+The AI review sees the commits, the changed files and the diff, up to about 60 KB. It is told which
+files were left out. For an update it judges whether the two branches clash, and does not review the
+parent's commits again.
+
+| Input | Meaning |
+| --- | --- |
+| `branch_id` | The branch to land or update |
+| `approval` | When to ask you first: `when_unsure` (default) asks when the review's confidence is below the threshold, `always`, or `never` |
+
+The rules are in [`scripts/topology.json`](scripts/topology.json): the branch types with their name
+pattern, parent and strategy. Override any key in `.artalized/branch-ops.json`, for example:
+
+```json
+{
+  "parents": {"task/login-form": "milestone/v2-auth"},
+  "testCommand": "npm test",
+  "confidenceThreshold": 0.9
+}
+```
+Branch Atlas, an Artalized add-on that is not released yet, includes a pinned copy of these two pipelines and `clean-up`, and draws its graph
+from the same rules. Change them here; Atlas takes a newer version with its `tool/git_ops.py`.
+
+## Deleting merged branches
+
+`clean-up` takes the input `branches`: local branches, separated by spaces. It judges each one again
+right before deleting it, and prints the command that brings it back. Nothing on a remote is deleted.
+
+It deletes a branch only when a rule lands its type by squash and its parent has all of its work: a
+merge would change nothing, or one commit of the parent made exactly the branch's change and no
+later one undid it. It keeps a branch that is open in any working tree, and the long-lived ones,
+which are `requirements` unless `.artalized/branch-ops.json` says otherwise:
+
+```json
+{"longLived": ["requirements", "docs-site"]}
+```
+
+## Integrating several branches
+
+`integrate` works in any git repository. It first trial-merges each branch with the target and
+each pair of branches, and fixes the merge order: a branch that contains another comes after it,
+then fewest collisions, fewest changed files and name. It then merges on a new `artalized-integrate/...`
+branch in a worktree of its own, tests after each merge and once on the final result, and
+fast-forwards the target only after you approve the report. Pushing is asked separately.
+
+| Input | Meaning |
+| --- | --- |
+| `branches` | The branches, separated by spaces, commas or lines |
+| `target_branch` | Default: `mainline_branch` in `.artalized/config.json`, else the repository's trunk |
+| `resolve` | `agent` (default) lets an agent repair a conflict or a failing merge; `off` sets the branch aside |
+| `check_only` | Stop after the collision and order report |
+
+Name your tests in `.artalized/integrate.json` and commit it to the target:
+
+```json
+{"tests": [{"name": "engine", "command": "cd pipeline && uv run pytest", "paths": ["pipeline/**"]}]}
+```
+
+An entry is a `name`, a `command` and, optionally, `paths` (it then runs after a merge that changes
+one of them, and always on the final result) and `timeout_seconds` (default 900). The list is read
+from the target's commit, so a branch cannot change the commands that judge it. Without a list, the
+pipeline looks for a test command in `Makefile`, `package.json`, `pyproject.toml`, `Cargo.toml`,
+`go.mod` and `pubspec.yaml` at the root and asks you to confirm it.
+
+- An entry that already fails on the unchanged target is not counted against a branch, but the
+  result is offered for approval only when every entry passes on it.
+- A run that cannot ask approves nothing, and needs a committed test list.
+- Merge and commit hooks are skipped; the tests are what judges a merge.
+- A repair is part of its merge commit; the report shows the agent's change as a diff of its own.
+  An agent that states no change declines: the branch is set aside and its summary is the reason.
+- A command such as `make test` is still defined by files that a branch can change. The report
+  names each branch's changes to such files and to test files.
+- The agent only reads; a script applies the changes it answers with. It may not change files that
+  define what the tests run (`.artalized/`, Makefiles, `package.json`, `pyproject.toml` and the
+  like, and the scripts the commands name) or test files that did not conflict. A conflict in such
+  a command file, and a conflict without markers (binary, or changed on one side and deleted on the
+  other), sets the branch aside.
+- A conflicting test file must keep the tests of both sides by name. Weakened assertions are not
+  detected; read the agent's diff in the report.
+- Only the approved commit is pushed. A file of yours that git ignores is never overwritten.
+- A cancelled run, and a run whose agent step failed (no assistant login, for example), leave the
+  worktree under `.worktrees/artalized-integrate/`. Continuing the failed run uses it again; a new run
+  removes it.
+- Tools in your home folder (`uv`, `npm`, `cargo`) need `artalized project tools approve` first.
+
+## Install
+
+Each [release](https://github.com/Artalized/git-ops/releases) attaches `git-ops-<version>.tar.gz`
+and `git-ops-<version>.declaration.json`, a ready-to-copy declaration block signed with the
+Artalized publisher key.
+
+1. Trust the Artalized publisher in your workspace's `.artalized/trusted-publishers.json`:
+
+   ```json
+   {
+     "version": 1,
+     "publishers": {
+       "artalized": {"name": "Artalized", "public_key": "ed25519:3vWMoiJD/Myt62mpFIuiBxyAkkWevVcnigIIzdTEMuQ="}
+     }
+   }
+   ```
+
+2. Add the release's declaration block to the `packs` list of `.artalized/dependencies.json`.
+3. Run `artalized-engine install-packs <workspace>`. The install verifies the sha256 and the
+   publisher signature before anything is unpacked, and records the signature as verified.
+
+The manifest's `supported_artalized_version` names the platform releases the pack supports; an
+install on a platform outside that range is refused.
+
+## Repository layout
+
+The pack content sits at the repository root (`manifest.json`, `contracts/`, `pipelines/`,
+`nodes/`, `bindings/`, `scripts/`, `mock-workflows/`). `tests/` holds the pack's own tests and
+`release/` its release tooling; neither is part of the released artifact.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+- **Script tests** run the node scripts directly and need only git, bash and Python.
+- **Engine tests** validate the pipelines with the artalized engine and need `artalized_pipeline`
+  importable, for example `uv run --with-editable <artalized checkout>/pipeline pytest`. They
+  skip without it.
+- **Engine end-to-end runs** (`tests/test_git_*_e2e_engine.py`) additionally drive artalized's own
+  e2e harness, so they need `ARTALIZED_CHECKOUT` set to an artalized source checkout and skip
+  without it.
+
+## Releasing
+
+Bump `version` in `manifest.json`, commit and push, then run:
+
+```bash
+ARTALIZED_CATALOG_URL=<catalog> ARTALIZED_CATALOG_TOKEN_FILE=<token file> release/release.py
+```
+
+The script builds the artifact, signs its declaration with `artalized-engine sign-pack` (the
+private key is read from `ARTALIZED_PUBLISHER_KEY`, default
+`~/.artalized-secrets/artalized-publisher.key`, and never lives in a repository), creates the
+`v<version>` GitHub Release with both files attached, and republishes the pack's
+artalized-catalog entry. `release/release.py --dry-run` builds and signs without publishing;
+`release/release.py --catalog-only` resubmits an existing release to a catalog. GitHub Actions
+is not used yet; a tag-triggered workflow can call the same script.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).

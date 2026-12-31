@@ -1,0 +1,11 @@
+{
+  "name": "route-push-approval",
+  "input": "applied_working_context",
+  "output": {
+    "branch_key": {
+      "type": "string"
+    }
+  },
+  "description": "Logic-node contract for rebase — reads .artalized/config.json and routes to the 'approval-needed' branch when 'push_approval_required' is true, otherwise to the 'auto' branch.",
+  "tools": []
+}
