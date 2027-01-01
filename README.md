@@ -65,7 +65,7 @@ pattern, parent and strategy. Override any key in `.artalized/branch-ops.json`, 
   "confidenceThreshold": 0.9
 }
 ```
-Branch Atlas, an Artalized add-on that is not released yet, includes a pinned copy of these two pipelines and `clean-up`, and draws its graph
+[Branch Atlas](https://github.com/Artalized/branch-atlas), an Artalized add-on, includes a pinned copy of these two pipelines and `clean-up`, and draws its graph
 from the same rules. Change them here; Atlas takes a newer version with its `tool/git_ops.py`.
 
 ## Deleting merged branches
