@@ -41,6 +41,8 @@
   overwrite or delete it
 - `land`, `update` and `clean-up` use the branch when a tag has the same name. `land` and `update`
   used to say that the branch does not exist, or took another parent for it
+- A release attaches `git-ops.versions.json`, the list of every released version with the
+  Artalized range it supports and its signed declaration
 
 ## 0.1.0 - 2027-01-01
 
