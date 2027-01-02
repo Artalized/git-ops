@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2027-01-02
 
 - `integrate` uses one name, "text conflicts", for what its first report shows: in the list of trial
   merges, in the merge order and in the label of the `check_only` input
