@@ -136,7 +136,12 @@ pipeline looks for a test command in `Makefile`, `package.json`, `pyproject.toml
 
 - An entry that already fails on the unchanged target is not counted against a branch, but the
   result is offered for approval only when every entry passes on it.
-- A run that cannot ask approves nothing, and needs a committed test list.
+- A run that cannot ask approves nothing, and needs a committed test list. It leaves the target
+  unchanged. When the final tests pass and something was merged, it ends with a message that names
+  the `artalized-integrate/...` branch that holds the tested result. To apply it, run `integrate`
+  again where it can ask, or fast-forward the target by hand:
+  `git switch <target> && git merge --ff-only <branch>`, then `git branch -d <branch>`. A pipeline
+  that calls `integrate` ends with this run unless the call declares `capture_ending: [completed]`.
 - Merge and commit hooks are skipped; the tests are what judges a merge.
 - A repair is part of its merge commit; the report shows the agent's change as a diff of its own.
   An agent that states no change declines: the branch is set aside and its summary is the reason.

@@ -135,6 +135,11 @@ def _run_status(result) -> str:
     return result.identity_store.get_run(result.run_id)["end_status"] or "completed"
 
 
+def _run_message(result) -> str:
+    """The message a node ended the run with, which a client and the command line display."""
+    return result.identity_store.get_run(result.run_id)["end_message"] or ""
+
+
 def test_a_clean_set_is_merged_and_the_target_fast_forwarded_on_approval(e2e_harness, repository):
     repository.base()
     repository.branch("alpha", {"alpha.txt": "a\n"})
@@ -510,6 +515,25 @@ def test_a_run_that_cannot_ask_approves_nothing(e2e_harness, repository):
     result.assert_complete()
     assert "### alpha: merged" in str(_output(result, "verify_final", "report"))
     assert "alpha.txt" not in repository.files("main")
+    left = repository.git("branch", "--list", "artalized-integrate/*").strip()
+    assert left and "alpha.txt" in repository.files(left)
+    message = _run_message(result)
+    assert "'main' is unchanged" in message
+    assert "could not ask for approval" in message
+    assert f"left on the branch '{left}'" in message
+
+
+def test_a_run_that_cannot_ask_and_merges_nothing_names_no_branch(e2e_harness, repository):
+    repository.base()
+    repository.branch("bad", {"bad.txt": "broken\n"})
+
+    result = _integrate(e2e_harness, "bad", non_interactive="true")
+
+    result.assert_complete()
+    assert "Nothing to integrate; 'main' stays as it is." in _report(result)
+    assert _run_message(result) == ""
+    assert _output(result, "verify_final", "integration_branch") == ""
+    assert repository.git("branch", "--list", "artalized-integrate/*") == ""
 
 
 def test_a_run_that_cannot_ask_stops_without_a_committed_test_list(e2e_harness, repository):
