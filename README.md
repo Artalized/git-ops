@@ -260,7 +260,7 @@ cat > "$(artalized project root)/trusted-publishers.json" <<'EOF'
 EOF
 
 # 3. Install the release and register its pipelines.
-artalized pack add https://github.com/Artalized/git-ops/releases/download/v0.1.0/git-ops-0.1.0.declaration.json
+artalized pack add https://github.com/Artalized/git-ops/releases/download/v0.2.0/git-ops-0.2.0.declaration.json
 ```
 
 `artalized pack add` checks the digest and the signature before anything is unpacked and prints
