@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Shared helpers for the optimize node scripts (arch-002 worktree-isolated
-# redesign). Sourced — not executed. Provides:
+# Shared helpers for the optimize node scripts, which build the rewritten
+# history outside the caller's working tree. Sourced — not executed. Provides:
 #   - the shared state-file path (anchored to the repository's COMMON git dir so
 #     every node, whether running from the caller's tree or the scratch
 #     worktree, reads/writes the same file)
@@ -31,10 +31,10 @@ optimize_state_file() {
 }
 
 # Resolve the ref to optimize a branch against. Prefers the remote-tracking
-# `origin/<target>` when it exists (the historical behaviour); falls back to the
-# local `<target>` branch when no such remote ref is present (e.g. a sandbox or
-# any repository with no `origin` remote — arch-002 problem 3). Prints the
-# resolved ref name on stdout; returns non-zero when neither exists.
+# `origin/<target>` when it exists (the historical behaviour); falls back to
+# the local `<target>` branch when no such remote ref is present (e.g. a
+# sandbox or any repository with no `origin` remote). Prints the resolved ref
+# name on stdout; returns non-zero when neither exists.
 resolve_target_ref() {
     local target="$1"
     if git rev-parse --verify --quiet "refs/remotes/origin/${target}" >/dev/null; then
@@ -66,7 +66,7 @@ resolve_source_ref() {
 
 # Print the worktree path that currently has <branch> checked out, or nothing
 # when the branch is not checked out in any worktree. Used to detect and refuse
-# operations that would collide with a linked worktree (arch-002 problem 1).
+# operations that would collide with a linked worktree.
 worktree_holding_branch() {
     local branch="$1"
     git worktree list --porcelain | python3 -c '
@@ -93,10 +93,10 @@ caller_worktree_path() {
 
 # Reclaim a leftover scratch worktree + temp branch from a PRIOR optimize run
 # that failed/aborted/timed out before cleanup ran. The scratch worktree and
-# `<source>-optimize` branch are throwaways — a stale leftover is always safe to
-# discard. Without this a failed run permanently bricks every subsequent run at
-# create-side-branch ("branch already exists"), masked as subprocess_died
-# (bug-010). Idempotent: a no-op when nothing is left over.
+# `<source>-optimize` branch are throwaways — a stale leftover is always safe
+# to discard. Without this a failed run permanently bricks every subsequent run
+# at create-side-branch ("branch already exists"), masked as subprocess_died.
+# Idempotent: a no-op when nothing is left over.
 #
 # Args: $1 = temp branch name, $2 = scratch worktree path.
 reclaim_scratch_artifacts() {

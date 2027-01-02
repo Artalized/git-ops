@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: validate-commits (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: validate-commits (both strategies: worktree-isolated and
+# lightweight).
 #
 # The Conventional Commits walk and its validation body are shared between
 # both strategies; only the commit range and the working directory differ.

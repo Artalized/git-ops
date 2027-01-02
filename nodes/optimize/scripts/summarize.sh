@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: summarize (arch-003 terminal summary node).
+# Pipeline node: summarize (terminal summary node).
 #
 # The success-path terminal node. Runs after apply-to-working + cleanup-side-branch
 # have moved the source branch to the optimized history and torn down the scratch

@@ -13,21 +13,21 @@
 # limitations under the License.
 """Focused per-script tests for the commit node scripts.
 
-Each test invokes the deterministic script nodes directly with crafted inputs on
-an isolated throwaway git repository, covering the acceptance criteria that a
+Each test invokes the deterministic script nodes directly with crafted inputs
+on an isolated throwaway git repository, covering the behavior that a
 happy-path engine run alone would not exercise:
 
 - check-preconditions: rebase/mainline-guard/staging-strategy detection and the
-  clean no-op when there is nothing to commit (AC-003, AC-004); the optional
-  trigger-time target-branch switch and its interaction with the mainline
-  guard and an in-progress rebase (arch-001).
-- stage: applies the staging strategy and emits the agent context (AC-002).
+  clean no-op when there is nothing to commit; the optional trigger-time
+  target-branch switch and its interaction with the mainline guard and an
+  in-progress rebase.
+- stage: applies the staging strategy and emits the agent context.
 - execute-plan: produces atomic commits from a plan and retries once past a
-  pre-commit hook that re-formats files (AC-006).
+  pre-commit hook that re-formats files.
 - validate-commits: enforces the conventional-commit format and fails on a
-  violation (AC-006).
-- push: skips on a detached HEAD and when no remote is configured (AC-007).
-- summarize / noop-end: emit a structured human-readable result (AC-007).
+  violation.
+- push: skips on a detached HEAD and when no remote is configured.
+- summarize / noop-end: emit a structured human-readable result.
 """
 
 import json
@@ -223,7 +223,7 @@ def test_a_repository_can_allow_commits_on_its_main_branch(repo):
 
 
 def test_check_preconditions_switches_to_target_branch(repo):
-    """arch-001: an explicit target_branch input switches the checkout before
+    """An explicit target_branch input switches the checkout before
     staging, so a UI-triggered run can commit onto a branch other than
     whatever happens to be checked out."""
     _git(["branch", "feature"], cwd=repo)

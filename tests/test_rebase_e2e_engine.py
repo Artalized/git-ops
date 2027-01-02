@@ -378,9 +378,9 @@ class TestGitRebaseEngineRuntimeE2E:
                     "route_push_approval": "auto",
                 },
             ),
-            # source/target are external trigger inputs (REQ-PIPELINE-035), not
-            # interactive prompts. Empty target resolves to mainline master. The
-            # push-approval gate is skipped on the auto route, so no HITL answers.
+            # source/target are external trigger inputs, not interactive prompts. Empty
+            # target resolves to mainline master. The push-approval gate is skipped on
+            # the auto route, so no HITL answers.
             initial_inputs={"source_branch": feature, "target_branch": ""},
         )
 

@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: reset-to-target (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: reset-to-target (both strategies: worktree-isolated and
+# lightweight).
 #
 # worktree-isolated: rewinds the branch and unstages its changes INSIDE the
 # scratch worktree: `git reset --soft <base-commit>` followed by

@@ -17,11 +17,11 @@ set -euo pipefail
 
 # Stdin: JSON map {"source_branch": "<value-or-empty>",
 #                  "target_branch": "<value-or-empty>"} produced by the engine
-# from the pipeline's external `inputs:` (REQ-PIPELINE-035), supplied by the
-# caller at trigger time. `source_branch` selects which branch the run rebases;
-# when omitted the current checkout is used. `target_branch` falls back to
-# .artalized/config.json mainline_branch, then to the
-# repository's own main branch (scripts/mainline.py).
+# from the pipeline's external `inputs:`, supplied by the caller at trigger
+# time. `source_branch` selects which branch the run rebases; when omitted the
+# current checkout is used. `target_branch` falls back to
+# .artalized/config.json mainline_branch, then to the repository's own main
+# branch (scripts/mainline.py).
 INPUT=$(cat)
 
 PARSED=$(printf '%s' "${INPUT}" | python3 -c '

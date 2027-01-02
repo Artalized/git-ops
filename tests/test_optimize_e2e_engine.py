@@ -242,9 +242,9 @@ class TestGitOptimizeEngineRuntimeE2E:
             scripted_fixture=ScriptedFixture(
                 agent_outputs={"agent_analyze_plan": _PLAN},
             ),
-            # source/target/mode are external trigger inputs (REQ-PIPELINE-035),
-            # not interactive prompts. The approval gate is skipped on the auto
-            # route, so no HITL answers are needed.
+            # source/target/mode are external trigger inputs, not interactive prompts.
+            # The approval gate is skipped on the auto route, so no HITL answers are
+            # needed.
             initial_inputs={
                 "source_branch": feature,
                 "target_branch": "",
@@ -297,7 +297,7 @@ class TestGitOptimizeEngineRuntimeE2E:
         _assert_optimized(e2e_harness.workspace_root, feature, env, pre_tree)
 
     def test_approval_route_rejection_does_not_apply(self, e2e_harness):
-        """bug-011: answering the approval gate 'no' must NOT apply the rewrite.
+        """Answering the approval gate 'no' must NOT apply the rewrite.
 
         The run ends as a clean not-applied no-op: apply_to_working never runs,
         the source branch is left untouched, and the scratch is cleaned up.
@@ -329,13 +329,13 @@ class TestGitOptimizeEngineRuntimeE2E:
         result.assert_node_output("hitl_approval", "rejected")
         # The reject path cleaned up; apply/merge never ran.
         result.assert_node_completed("reject_cleanup")
-        # The summary node is on the applied path only (arch-003) — never on reject.
+        # The summary node is on the applied path only — never on reject.
         assert not result.instance_rows("summarize"), "summarize must not run on the rejected path"
         assert not any(
             r["status"] == "complete" for r in result.instance_rows("apply_to_working")
-        ), "apply_to_working must NOT run when approval was rejected (bug-011)"
+        ), "apply_to_working must NOT run when approval was rejected"
         assert not any(r["status"] == "complete" for r in result.instance_rows("merge_approval")), (
-            "merge_approval must NOT converge on a rejected answer (bug-011)"
+            "merge_approval must NOT converge on a rejected answer"
         )
 
         # The source branch is unchanged — the optimization was not applied.
@@ -343,7 +343,7 @@ class TestGitOptimizeEngineRuntimeE2E:
             ["rev-parse", feature], cwd=e2e_harness.workspace_root, env=env
         ).stdout.strip()
         assert source_after == source_before, (
-            "source branch must be untouched when approval is rejected (bug-011)"
+            "source branch must be untouched when approval is rejected"
         )
         # Scratch artifacts were discarded.
         assert not _git(

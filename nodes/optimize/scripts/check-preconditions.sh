@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: check-preconditions (arch-002 worktree-isolated redesign).
+# Pipeline node: check-preconditions.
 #
 # Validates the run parameters WITHOUT touching the caller's working tree. The
 # optimization runs in a dedicated scratch worktree (created by the next node),
@@ -31,12 +31,12 @@
 # Stdin: JSON map {"source_branch": "<value-or-empty>",
 #                  "target_branch": "<value-or-empty>", "mode": "<default|2-pass>",
 #                  "strategy": "<lightweight|worktree-isolated|empty>"}
-#        — the pipeline's external `inputs:` (REQ-PIPELINE-035), supplied by the
-#        caller at trigger time. `source_branch` selects which branch to
-#        optimize; when omitted the caller's current branch is used as the
-#        source (resolved by ref, still without switching the tree). `strategy`
-#        is operator configuration resolved via `${config.strategy}`, not a
-#        trigger-time input.
+#        — the pipeline's external `inputs:`, supplied by the caller at trigger
+#        time. `source_branch` selects which branch to optimize; when omitted
+#        the caller's current branch is used as the source (resolved by ref,
+#        still without switching the tree). `strategy` is operator
+#        configuration resolved via `${config.strategy}`, not a trigger-time
+#        input.
 # Stdout: the resolved target ref name on its own line (next node's stdin).
 # Side effects: writes run state to the shared optimize.state file.
 
@@ -155,7 +155,7 @@ SOURCE_TIP=$(git rev-parse "${SOURCE_REF}^{commit}")
 # fine (apply will fast-forward it in place — that is the expected UX when you
 # optimize the branch you are standing on). But a source branch checked out in
 # a DIFFERENT linked worktree is refused: apply cannot move a ref that another
-# worktree owns, and silently hijacking it is exactly the arch-002 hazard.
+# worktree owns, and moving it anyway would change a branch under its user.
 CALLER_WT=$(caller_worktree_path)
 HOLDING_WT=$(worktree_holding_branch "${SOURCE_BRANCH}")
 if [[ -n "${HOLDING_WT}" && "${HOLDING_WT}" != "${CALLER_WT}" ]]; then

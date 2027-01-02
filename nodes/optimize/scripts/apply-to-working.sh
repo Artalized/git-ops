@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: apply-to-working (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: apply-to-working (both strategies: worktree-isolated and
+# lightweight).
 #
 # Runs after the merge-approval gate (auto or HITL). Resolves the optimized
 # commit per strategy — worktree-isolated reads it off the scratch worktree's

@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: cleanup-side-branch (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: cleanup-side-branch (both strategies: worktree-isolated and
+# lightweight).
 #
 # worktree-isolated: removes the scratch worktree (git worktree remove) and
 # deletes the temporary "<source>-optimize" branch.

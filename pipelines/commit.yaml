@@ -20,17 +20,16 @@ pipeline:
       source: external
       default: ""
 
-  # REQ-UI-063: `branch` is declared relevant so the launch dialog shows a
-  # branch picker — generalizing what was a bespoke `inputs.target_branch`
-  # (`type: branch, source: external`) into the shared invocation-context
-  # declaration every pipeline can use. When provided, check_preconditions
-  # switches to it before the mainline guard evaluates the checkout
-  # (arch-001) — CLI invocation needs no equivalent knob since `ai`'s ambient
-  # facts (cwd/worktree/branch) already disambiguate the branch; when empty
-  # the current auto-detect behavior is unchanged (the engine seeds
-  # ${pipeline.branch} to "" absent any resolved invocation context, matching
-  # the prior `target_branch` default). Referenced downstream as
-  # ${pipeline.branch}.
+  # `branch` is declared relevant so the launch dialog shows a branch picker —
+  # generalizing what was a bespoke `inputs.target_branch` (`type: branch,
+  # source: external`) into the shared invocation-context declaration every
+  # pipeline can use. When provided, check_preconditions switches to it before
+  # the mainline guard evaluates the checkout — CLI invocation needs no
+  # equivalent knob since `ai`'s ambient facts (cwd/worktree/branch) already
+  # disambiguate the branch; when empty the current auto-detect behavior is
+  # unchanged (the engine seeds ${pipeline.branch} to "" absent any resolved
+  # invocation context, matching the prior `target_branch` default). Referenced
+  # downstream as ${pipeline.branch}.
   context:
     branch: relevant
 
@@ -154,9 +153,9 @@ pipeline:
       # Pushes to the configured upstream. Runs only when validate_commits found a
       # branch and a remote it can push to.
       script: git-ops:nodes/commit/scripts/push.sh
-      # The push reaches the workspace origin only through the git publish broker
-      # (REQ-SECURITY-012), which publishes exactly the branch declared here: the
-      # branch the run committed on.
+      # The push reaches the workspace origin only through the git publish
+      # broker, which publishes exactly the branch declared here: the branch
+      # the run committed on.
       capabilities:
         publish_branch:
           branch: "${nodes.validate_commits.branch}"

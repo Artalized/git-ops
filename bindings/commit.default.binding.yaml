@@ -8,11 +8,11 @@
 # `streaming` is a per-pipeline runtime setting the pack manifest cannot carry,
 # so it needs a binding profile.
 #
-# `ai_tool` and `resolve` are both omitted deliberately (REQ-PIPELINE-069): this
-# binding declares only what it changes. `ai_tool` inherits `claude` from this
-# pack's own manifest.json, and the `commit` contract resolves implicitly
-# to `git-ops:commit` via the pack-of-pipeline fallback -- restating either
-# here would just be a no-op a reader has to double-check against the manifest.
+# `ai_tool` and `resolve` are both omitted deliberately: this binding declares
+# only what it changes. `ai_tool` inherits `claude` from this pack's own
+# manifest.json, and the `commit` contract resolves implicitly to
+# `git-ops:commit` via the pack-of-pipeline fallback -- restating either here
+# would just be a no-op a reader has to double-check against the manifest.
 
 binding:
   pipeline: commit

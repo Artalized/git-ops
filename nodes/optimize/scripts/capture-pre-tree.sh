@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: capture-pre-tree (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: capture-pre-tree (both strategies: worktree-isolated and
+# lightweight).
 #
 # worktree-isolated: captures the pre-optimization tree hash of the source
 # branch tip from inside the scratch worktree (HEAD there is

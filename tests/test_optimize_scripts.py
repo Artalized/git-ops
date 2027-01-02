@@ -14,20 +14,18 @@
 """
 Focused per-script tests for the optimize node scripts.
 
-The full optimize pipeline is exercised end-to-end through the real engine
-by ``pipeline/tests/e2e/test_optimize_e2e_engine.py`` (the REQ-PIPELINE-052
-engine-runtime harness). These tests cover the worktree-isolated redesign
-(arch-002), the REQ-PACK-015 lightweight plumbing-based rewrite strategy, and
-per-script failure modes a happy-path engine run does not reach, each by
-invoking the scripts directly with crafted inputs:
+The full optimize pipeline is exercised end-to-end through the real engine by
+``tests/test_optimize_e2e_engine.py``. These tests cover the worktree-isolated
+strategy, the lightweight plumbing-based rewrite strategy, and per-script
+failure modes a happy-path engine run does not reach, each by invoking the
+scripts directly with crafted inputs:
 
 - The rewrite runs in a dedicated scratch worktree and never touches the
-  caller's working tree or HEAD (arch-002 problems 1 & 2).
-- The pipeline works against a repository with NO ``origin`` remote
-  (arch-002 problem 3).
+  caller's working tree or HEAD.
+- The pipeline works against a repository with NO ``origin`` remote.
 - A source branch checked out in another worktree is refused cleanly.
 - verify-tree-integrity preserves the scratch worktree on tree mismatch.
-- The lightweight strategy (REQ-PACK-015) rebuilds the same commits through
+- The lightweight strategy rebuilds the same commits through
   git plumbing against a temporary index, materializing no working copy, and
   produces a tree-identical history to the worktree-isolated strategy —
   including for an executable file, a symlink, and a file deletion.
@@ -130,7 +128,7 @@ def _build_feature_branch(local: Path):
     return feature
 
 
-# A dedicated plan/fixture pair for TC-002's tree-hash-equality coverage. The
+# A dedicated plan/fixture pair for the tree-hash-equality coverage. The
 # plumbing path has to carry an executable bit, a symlink, and a deletion
 # across explicitly (`--cacheinfo <mode>`, `--force-remove`); the
 # worktree-isolated path gets all three for free from `git add`/the working
@@ -252,7 +250,7 @@ def git_repo(tmp_path):
 
 @pytest.fixture()
 def git_repo_no_origin(tmp_path):
-    """Local-only repo with NO remote at all (arch-002 problem 3).
+    """Local-only repo with NO remote at all.
 
     Mirrors the demo sandbox: a ``master`` mainline branch plus a 4-commit
     ``feature-e2e`` branch, no ``origin``. Returns (local_dir, feature, env).
@@ -299,24 +297,25 @@ def _run_rewrite_with_plan(local, env, source_branch, plan, strategy="", target_
 
 
 def _run_full_rewrite(local, env, source_branch, target_branch="", strategy=""):
-    """Drive the fixed two-group `_PLAN` through `_run_rewrite_with_plan`. Every
-    pre-existing call site omits `strategy`, which keeps the four pre-existing
-    worktree-isolated tests running through the same code path they ran
-    through before REQ-PACK-015 (an empty strategy is the "setting absent"
-    case check-preconditions.sh silently defaults to worktree-isolated)."""
+    """Drive the fixed two-group `_PLAN` through `_run_rewrite_with_plan`.
+    Every pre-existing call site omits `strategy`, which keeps the four
+    pre-existing worktree-isolated tests running through the same code path
+    they ran through before the lightweight strategy existed (an empty strategy
+    is the "setting absent" case check-preconditions.sh silently defaults to
+    worktree-isolated)."""
     return _run_rewrite_with_plan(
         local, env, source_branch, _PLAN, strategy=strategy, target_branch=target_branch
     )
 
 
 class TestGitOptimizeWorktreeIsolation:
-    """arch-002: the rewrite runs in a scratch worktree and never mutates the
+    """The rewrite runs in a scratch worktree and never mutates the
     caller's tree; a missing ``origin`` is tolerated."""
 
     def test_full_rewrite_leaves_caller_tree_untouched(self, git_repo):
         """Happy path: caller stands on an UNRELATED branch; the source branch
         is optimized in a scratch worktree and the caller's tree/HEAD never
-        change (arch-002 problems 1 & 2)."""
+        change."""
         local, feature, env = git_repo
 
         # Caller stands on master — a different branch than the one optimized.
@@ -349,7 +348,7 @@ class TestGitOptimizeWorktreeIsolation:
         assert not _state_path(local).exists()
 
     def test_summarize_emits_human_readable_result(self, git_repo):
-        """arch-003: the terminal summarize node reports source/target/mode, the
+        """The terminal summarize node reports source/target/mode, the
         history count before -> after, tree-integrity confirmation, the new commit
         list, and the next-step force-push — and consumes the run state file."""
         local, feature, env = git_repo
@@ -371,7 +370,7 @@ class TestGitOptimizeWorktreeIsolation:
 
     def test_full_rewrite_works_without_origin(self, git_repo_no_origin):
         """The full rewrite completes against a repo with NO remote, falling
-        back to the local target branch (arch-002 problem 3)."""
+        back to the local target branch."""
         local, feature, env = git_repo_no_origin
         assert _git(["remote"], cwd=local).stdout.strip() == ""
 
@@ -414,7 +413,7 @@ class TestGitOptimizeWorktreeIsolation:
 
     def test_source_branch_checked_out_elsewhere_is_refused(self, git_repo):
         """check-preconditions refuses when the source branch is checked out in
-        another worktree (arch-002 problem 1)."""
+        another worktree."""
         local, feature, env = git_repo
         _git(["checkout", "master"], cwd=local)
 
@@ -435,9 +434,8 @@ class TestGitOptimizeWorktreeIsolation:
         assert "checked out in another worktree" in result.stderr
 
     def test_preconditions_does_not_switch_caller_branch(self, git_repo):
-        """check-preconditions resolves the source branch by ref and leaves the
-        caller standing where they were (arch-002 problem 2 — supersedes the
-        former arch-001 'switches to source branch' behaviour)."""
+        """check-preconditions resolves the source branch by ref and leaves
+        the caller standing where they were."""
         local, feature, env = git_repo
         _git(["checkout", "master"], cwd=local)
 
@@ -530,10 +528,10 @@ class TestGitOptimizeFailureModes:
         assert "does not exist" in result.stderr
 
     def test_create_side_branch_reclaims_stale_leftover(self, git_repo):
-        """bug-010 (supersedes the old collision-fails behaviour): a leftover
-        scratch worktree + `<source>-optimize` branch from a prior failed run is
-        reclaimed (discarded) so create-side-branch proceeds instead of bricking
-        every subsequent run with 'already exists'."""
+        """A leftover scratch worktree + `<source>-optimize` branch from a
+        prior failed run is reclaimed (discarded) so create-side-branch
+        proceeds instead of bricking every subsequent run with 'already
+        exists'."""
         local, feature, env = git_repo
 
         payload = json.dumps(
@@ -556,8 +554,8 @@ class TestGitOptimizeFailureModes:
             check=False,
         )
         assert result.returncode == 0, (
-            f"create-side-branch must reclaim a stale leftover and proceed "
-            f"(bug-010); stderr: {result.stderr!r}"
+            f"create-side-branch must reclaim a stale leftover and proceed; "
+            f"stderr: {result.stderr!r}"
         )
         assert "Reclaiming leftover scratch artifacts" in result.stderr
         # The fresh scratch worktree is present and on the temp branch.
@@ -565,7 +563,7 @@ class TestGitOptimizeFailureModes:
         assert f"{feature}-optimize" in worktrees
 
     def test_full_rewrite_succeeds_after_a_prior_leftover(self, git_repo):
-        """bug-010 end-to-end: a leftover from a prior aborted run does not block
+        """End-to-end: a leftover from a prior aborted run does not block
         a fresh full rewrite — the run reclaims and completes."""
         local, feature, env = git_repo
 
@@ -595,7 +593,7 @@ class TestGitOptimizeFailureModes:
 
 
 class TestGitOptimizeLightweightStrategy:
-    """REQ-PACK-015: the lightweight strategy rebuilds the same commits through
+    """The lightweight strategy rebuilds the same commits through
     git plumbing against a temporary index (no `git worktree add`, no checkout
     of the caller's tree) and moves the source branch ref to the rebuilt tip.
     Strategy selection itself (default/absent/unrecognised) is also covered
@@ -603,10 +601,9 @@ class TestGitOptimizeLightweightStrategy:
     ran."""
 
     def test_lightweight_rewrite_leaves_caller_tree_untouched(self, git_repo):
-        """TC-001/AC-001: mirrors
-        test_full_rewrite_leaves_caller_tree_untouched on the lightweight
-        path. The source branch moves, the rewritten history is the two
-        expected conventional commits, and the caller's working tree, index
+        """Mirrors test_full_rewrite_leaves_caller_tree_untouched on the
+        lightweight path. The source branch moves, the rewritten history is the
+        two expected conventional commits, and the caller's working tree, index
         and current branch are unchanged."""
         local, feature, env = git_repo
 
@@ -631,11 +628,11 @@ class TestGitOptimizeLightweightStrategy:
         ]
 
     def test_both_strategies_produce_an_identical_tree(self, tmp_path):
-        """TC-002/AC-002: lightweight and worktree-isolated produce a
-        byte-identical final tree for the same input, including an executable
-        file, a symlink, and a file deleted relative to target — this is the
-        check that catches a lost executable bit, a dereferenced symlink or an
-        unapplied deletion in the plumbing path."""
+        """Lightweight and worktree-isolated produce a byte-identical final
+        tree for the same input, including an executable file, a symlink, and a
+        file deleted relative to target — this is the check that catches a lost
+        executable bit, a dereferenced symlink or an unapplied deletion in the
+        plumbing path."""
         worktree_local, worktree_feature, worktree_env = _build_special_repo(
             tmp_path / "worktree-repo"
         )
@@ -667,7 +664,7 @@ class TestGitOptimizeLightweightStrategy:
         assert worktree_tree == lightweight_tree
 
     def test_absent_strategy_defaults_to_worktree_isolated(self, git_repo):
-        """TC-002/AC-002: an absent `strategy` setting silently falls back to
+        """An absent `strategy` setting silently falls back to
         worktree-isolated — no warning, since an unconfigured workspace is
         normal, not an error — and a run driven with it actually creates the
         scratch worktree."""
@@ -693,12 +690,12 @@ class TestGitOptimizeLightweightStrategy:
         assert Path(worktree_dir).exists()
 
     def test_unrecognised_strategy_warns_and_falls_back(self, git_repo):
-        """TC-002/AC-002: an unrecognised strategy value warns on stderr,
-        naming the rejected value, and falls back to worktree-isolated rather
-        than aborting — contrast with an invalid `mode`, which still hard-fails.
-        The asymmetry is deliberate (strategy is a performance-equivalent
-        execution path with a safe fallback; mode is a rewrite semantic the
-        caller explicitly asked for) and is pinned here, not left to drift."""
+        """An unrecognised strategy value warns on stderr, naming the rejected
+        value, and falls back to worktree-isolated rather than aborting —
+        contrast with an invalid `mode`, which still hard-fails. The asymmetry
+        is deliberate (strategy is a performance-equivalent execution path with
+        a safe fallback; mode is a rewrite semantic the caller explicitly asked
+        for) and is pinned here, not left to drift."""
         local, feature, env = git_repo
 
         payload = json.dumps(
@@ -723,9 +720,9 @@ class TestGitOptimizeLightweightStrategy:
         assert invalid_mode_result.returncode != 0
 
     def test_lightweight_tree_integrity_check_catches_mismatch(self, git_repo):
-        """TC-003/AC-003: mirrors test_tree_integrity_check_catches_mismatch on
-        the lightweight path. There is no scratch worktree to tamper with, so
-        the mismatch is forced by corrupting the captured PRE_TREE directly;
+        """Mirrors test_tree_integrity_check_catches_mismatch on the
+        lightweight path. There is no scratch worktree to tamper with, so the
+        mismatch is forced by corrupting the captured PRE_TREE directly;
         verify-tree-integrity still exits non-zero, reports both hashes, and
         the source branch is left at its original sha (apply never runs)."""
         local, feature, env = git_repo
@@ -773,7 +770,7 @@ class TestGitOptimizeLightweightStrategy:
         assert source_tip_after == source_tip_before, "apply-to-working must never run past the gate"
 
     def test_lightweight_source_branch_checked_out_elsewhere_is_refused(self, git_repo):
-        """TC-003/AC-003: mirrors test_source_branch_checked_out_elsewhere_is_refused
+        """Mirrors test_source_branch_checked_out_elsewhere_is_refused
         with strategy='lightweight' — the checked-out-elsewhere guard lives in
         check-preconditions.sh and is strategy-independent, so a second linked
         worktree holding the source branch is refused identically."""
@@ -801,7 +798,7 @@ class TestGitOptimizeLightweightStrategy:
         assert "checked out in another worktree" in result.stderr
 
     def test_lightweight_materializes_no_working_copy(self, git_repo):
-        """TC-004/AC-004: no `git worktree list` entry, no new entry under the
+        """No `git worktree list` entry, no new entry under the
         common git dir's `optimize-worktrees/`, no `<source>-optimize` branch
         at any point during the run (checked right after create-side-branch,
         not only at the end — a create-then-delete would pass an
@@ -849,9 +846,8 @@ class TestGitOptimizeLightweightStrategy:
         assert not (common_dir / "optimize-index.tmp").exists()
 
     def test_lightweight_moves_source_branch_ref_to_rebuilt_tip(self, git_repo):
-        """TC-005/AC-001/AC-005: the source branch's sha after the run equals
-        the REBUILT_HEAD recorded in the state file just before
-        apply-to-working ran."""
+        """The source branch's sha after the run equals the REBUILT_HEAD
+        recorded in the state file just before apply-to-working ran."""
         local, feature, env = git_repo
         _git(["checkout", "master"], cwd=local)
 
@@ -878,7 +874,7 @@ class TestGitOptimizeLightweightStrategy:
         assert source_tip_after == rebuilt_head_before_apply
 
     def test_lightweight_rewrite_works_without_origin(self, git_repo_no_origin):
-        """TC-005/AC-005: mirrors test_full_rewrite_works_without_origin — the
+        """Mirrors test_full_rewrite_works_without_origin — the
         lightweight rewrite completes against a repo with NO remote, falling
         back to the local target branch."""
         local, feature, env = git_repo_no_origin
@@ -899,7 +895,7 @@ class TestGitOptimizeLightweightStrategy:
         assert len(log) == 2
 
     def test_lightweight_rewrite_when_caller_stands_on_source(self, git_repo):
-        """TC-005/AC-005: mirrors test_full_rewrite_when_caller_stands_on_source
+        """Mirrors test_full_rewrite_when_caller_stands_on_source
         — the SOURCE_IN_CALLER_TREE=1 apply path works on the lightweight
         strategy too, leaving working-tree content unchanged."""
         local, feature, env = git_repo
@@ -990,10 +986,9 @@ class TestOptimizePlanHandover:
 
 
 class TestDemoSandboxSeeder:
-    """bug-005: the demo sandbox must carry optimizable history so the
-    optimize pipeline can run end-to-end (Demo Is the Living Reference).
-    The committed seeder builds feature/payments several messy commits ahead of
-    develop in a local-only (no-origin) repo."""
+    """The demo sandbox must carry optimizable history so the optimize pipeline
+    can run end-to-end. The committed seeder builds feature/payments several
+    messy commits ahead of develop in a local-only (no-origin) repo."""
 
     # Plan the agent_analyze_plan node would emit for the seeded messy history:
     # the six fixup-style commits squash into two clean Conventional Commits.

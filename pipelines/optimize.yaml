@@ -7,11 +7,11 @@ pipeline:
     - squash commits
     - clean up commits
 
-  # REQ-PIPELINE-035: the run parameters are declared as external inputs the
-  # caller supplies at trigger time (CLI/UI launch), not collected through
-  # mid-run interactive prompts. `source_branch` is required and selects the
-  # branch the run optimizes; `target_branch` and `mode` are optional with
-  # sensible defaults. Referenced downstream as ${pipeline.<input_id>}.
+  # The run parameters are declared as external inputs the caller supplies at
+  # trigger time (CLI/UI launch), not collected through mid-run interactive
+  # prompts. `source_branch` is required and selects the branch the run
+  # optimizes; `target_branch` and `mode` are optional with sensible defaults.
+  # Referenced downstream as ${pipeline.<input_id>}.
   inputs:
     source_branch:
       type: branch
@@ -43,8 +43,8 @@ pipeline:
       label: "Check Preconditions"
       script: git-ops:nodes/optimize/scripts/check-preconditions.sh
       # The check runs `git remote update`, a read-only fetch that reaches the
-      # workspace origin through the engine broker (REQ-SECURITY-012), so the node
-      # declares `fetch_origin`; it never pushes.
+      # workspace origin through the engine broker, so the node declares
+      # `fetch_origin`; it never pushes.
       capabilities:
         fetch_origin: true
       outputs:

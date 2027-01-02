@@ -13,16 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: create-side-branch (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: create-side-branch (both strategies: worktree-isolated and
+# lightweight).
 #
 # worktree-isolated: creates the temporary "<source>-optimize" branch inside a
-# DEDICATED throwaway scratch worktree (git worktree add), leaving the
-# caller's working tree and current HEAD completely untouched. Every
-# downstream rewrite step runs inside that scratch worktree. The branch name
-# is deliberately distinct from rebase's "<source>-rebase" (Open
-# Question 3). If the branch already exists OR the scratch path is occupied
-# the script exits non-zero.
+# DEDICATED throwaway scratch worktree (git worktree add), leaving the caller's
+# working tree and current HEAD completely untouched. Every downstream rewrite
+# step runs inside that scratch worktree. The branch name is deliberately
+# distinct from rebase's "<source>-rebase". If the branch already exists OR the
+# scratch path is occupied the script exits non-zero.
 #
 # lightweight: a deliberate no-op. No branch, no worktree, and nothing under
 # optimize-worktrees/ is created — the rewrite is built later as unreferenced
@@ -88,8 +87,8 @@ WORKTREE_DIR="${COMMON_DIR}/optimize-worktrees/${TEMP_BRANCH}"
 # A leftover "${TEMP_BRANCH}" branch and/or scratch worktree means a PRIOR run
 # failed/aborted/timed out before cleanup-side-branch ran. Those artifacts are
 # throwaways, so reclaim (discard) them before creating fresh — otherwise the
-# failed run would permanently brick every subsequent run here (bug-010). The
-# reclaim is a no-op on a clean repo.
+# failed run would permanently brick every subsequent run here. The reclaim is
+# a no-op on a clean repo.
 if git show-ref --verify --quiet "refs/heads/${TEMP_BRANCH}" || [[ -e "${WORKTREE_DIR}" ]]; then
     echo "Reclaiming leftover scratch artifacts from a prior run ('${TEMP_BRANCH}')." >&2
     reclaim_scratch_artifacts "${TEMP_BRANCH}" "${WORKTREE_DIR}"
