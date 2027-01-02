@@ -93,6 +93,13 @@ conflict, on uncommitted changes, when a merge, rebase, cherry-pick, revert, pat
 is in progress where the branch is written, or when a worktree is out of reach. A branch that is
 open in a worktree inside the project is written there. The result stays on your local branches.
 
+They also stop, with nothing changed, when a file that git does not track in that checkout is in
+the place of a file that the run writes. Git overwrites such a file without asking
+when it is ignored, and deletes it when the checkout moves on. The message names the files: move
+them out of the checkout, then run again. The run looks right before it writes: an ignored file
+that you create in such a place after that, before Git has switched or merged, is still
+overwritten.
+
 The write looks again right before it starts, because an approval can take a while. A rebase can
 also conflict at a single commit although the two branches merge cleanly; that is found only during
 the write. When the write fails, it takes back only the merge or rebase that it started itself and
@@ -104,6 +111,12 @@ back, the run says where it left the checkout. The check of what is staged needs
 merge and 2.40 for a rebase that stopped at a commit; with an older Git a staged change is discarded
 there.
 
+After a write that succeeded, the project folder is put back on the branch you were on. When you
+started a merge or another operation there in the meantime, or when git refuses the switch, the run
+still ends as done: the write is not taken back. It leaves the checkout where it is and says so,
+with the command that goes back. The checkout is then normally on the branch that the run wrote;
+after a rebase or a bisect that you started there, it is on a commit, which the message names.
+
 The AI review sees the commits, the changed files and the diff, up to about 60 KB. It is told which
 files were left out. For an update it judges whether the two branches clash, and does not review the
 parent's commits again.
@@ -112,6 +125,9 @@ parent's commits again.
 | --- | --- |
 | `branch_id` | The branch to land or update |
 | `approval` | When to ask you first: `when_unsure` (default) asks when the review's confidence is below the threshold, `always`, or `never` |
+
+A tag with the same name as a branch changes nothing: the branch is used. Only the message of a
+merge commit then names that branch in full, as `refs/heads/<name>`.
 
 The rules are in [`scripts/topology.json`](scripts/topology.json): the branch types with their name
 pattern, parent and strategy. Override any key in `.artalized/branch-ops.json`, for example:

@@ -196,3 +196,19 @@ def test_readme_says_what_land_update_and_optimize_leave_alone():
     assert "`optimize` no longer deletes a branch of your own" in unreleased
     assert "it leaves the merge or rebase in place and says how to end it" in unreleased
     assert "is still discarded" not in unreleased
+
+
+def test_readme_says_when_the_checkout_is_not_put_back_and_what_is_in_the_way():
+    landing = " ".join(_section(README, "Landing and updating a branch").split())
+    assert "when a file that git does not track in that checkout is in the place of a file that the run writes" in landing
+    assert "move them out of the checkout, then run again" in landing
+    assert "the run still ends as done: the write is not taken back" in landing
+    assert "It leaves the checkout where it is and says so, with the command that goes back" in landing
+    assert "after a rebase or a bisect that you started there, it is on a commit" in landing
+    assert "an ignored file that you create in such a place after that" in landing
+    assert "A tag with the same name as a branch changes nothing: the branch is used" in landing
+    assert "merge commit then names that branch in full, as `refs/heads/<name>`" in landing
+    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
+    assert "`land` and `update` say where they left the checkout" in unreleased
+    assert "is in the place of a file that the run writes" in unreleased
+    assert "`land`, `update` and `clean-up` use the branch when a tag has the same name" in unreleased

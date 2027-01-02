@@ -56,7 +56,8 @@ def merge_state(source: GitSource, branch: dict[str, Any], parent: str) -> str:
     if strategy is None:
         return NOT_MERGED
     if strategy == "squash":
-        return SQUASHED if is_landed(source, branch["name"], parent) else NOT_MERGED
+        landed = is_landed(source, f"refs/heads/{branch['name']}", f"refs/heads/{parent}")
+        return SQUASHED if landed else NOT_MERGED
     return _merge_commit_state(source, branch["name"], parent)
 
 

@@ -159,6 +159,55 @@ def test_a_clean_up_deletes_what_is_merged_and_says_how_to_undo_it(workspace):
     assert output(workspace, "rev-parse", TASK) == commit
 
 
+def test_a_clean_up_judges_the_branch_and_not_a_tag_with_its_name(workspace):
+    git(workspace, "tag", TASK, MILESTONE)
+    commit = output(workspace, "rev-parse", f"refs/heads/{TASK}")
+
+    completed = clean_up(workspace, TASK)
+
+    assert completed.returncode == 1
+    assert f"{TASK}: {MILESTONE} does not have all of its work" in completed.stderr
+    assert output(workspace, "rev-parse", f"refs/heads/{TASK}") == commit
+
+
+def test_a_clean_up_deletes_a_landed_branch_that_shares_its_name_with_a_tag(workspace):
+    squash(workspace)
+    git(workspace, "tag", TASK, "develop")
+
+    completed = clean_up(workspace, TASK)
+
+    assert completed.returncode == 0, completed.stderr
+    assert f"Deleted {TASK}" in completed.stdout
+    assert f"refs/heads/{TASK}" not in output(workspace, "for-each-ref", "--format=%(refname)")
+    assert output(workspace, "rev-parse", f"refs/tags/{TASK}") == output(
+        workspace, "rev-parse", "refs/heads/develop"
+    )
+
+
+def test_a_clean_up_takes_the_name_git_gives_a_branch_beside_a_tag(workspace):
+    squash(workspace)
+    git(workspace, "tag", TASK, "develop")
+
+    completed = clean_up(workspace, f"heads/{TASK}")
+
+    assert completed.returncode == 0, completed.stderr
+    assert f"Deleted {TASK}. To bring it back: git branch {TASK} " in completed.stdout
+    assert f"refs/heads/{TASK}" not in output(workspace, "for-each-ref", "--format=%(refname)")
+
+
+def test_a_clean_up_keeps_a_branch_open_in_a_worktree_under_either_name(workspace, tmp_path):
+    squash(workspace)
+    git(workspace, "tag", TASK, "develop")
+    git(workspace, "worktree", "add", "--quiet", str(tmp_path / "open"), f"refs/heads/{TASK}")
+    git(tmp_path / "open", "checkout", "--quiet", TASK)
+
+    completed = clean_up(workspace, f"heads/{TASK}")
+
+    assert completed.returncode == 1
+    assert f"{TASK}: it is open in " in completed.stderr
+    assert output(workspace, "rev-parse", f"refs/heads/{TASK}")
+
+
 def test_a_clean_up_shows_each_outcome_on_the_run(workspace, tmp_path, monkeypatch):
     progress = tmp_path / "progress.txt"
     monkeypatch.setenv("ARTALIZED_HEADLINE_FILE", str(progress))

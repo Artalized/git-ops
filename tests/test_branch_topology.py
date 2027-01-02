@@ -81,3 +81,11 @@ def test_a_fallback_type_that_does_not_exist_is_refused(workspace):
 
     with pytest.raises(ValueError, match="fallbackType"):
         branch_topology.load_configuration(workspace)
+
+
+@pytest.mark.parametrize("tagged", ["task/login-form", "milestone/v2-auth", "develop", "master"])
+def test_a_tag_named_like_a_branch_changes_nothing(workspace, tagged):
+    fixture_repository.git(workspace, "tag", tagged, "master")
+
+    assert _resolve(workspace, "task/login-form") == ("task", "milestone/v2-auth", "squash")
+    assert _resolve(workspace, "develop") == ("develop", "master", "merge")

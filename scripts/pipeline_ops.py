@@ -31,6 +31,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -52,6 +53,7 @@ ASK_ALWAYS = "always"
 ASK_NEVER = "never"
 
 _NAMED_CONFLICTS = 5
+_NAMED_FILES_IN_THE_WAY = 5
 
 WRITE_LOCK_NAME = "branch-ops-write.lock"
 
@@ -349,7 +351,7 @@ def resolve_plan(branch_id: str, direction: str) -> dict[str, Any]:
         operation = REBASE if strategy == REBASE else MERGE
 
     return {
-        "branchId": branch_id,
+        "branchId": topology["name"],
         "branch": topology["name"],
         "parent": topology["parentId"],
         "type": topology["type"],
@@ -388,6 +390,16 @@ def directory_of(branch: str) -> Path:
         elif line == f"branch refs/heads/{branch}" and path is not None:
             return path
     return workspace_root()
+
+
+def branch_reference(branch: str) -> str:
+    """Return the full name of the local branch *branch*.
+
+    Git resolves a short name to a tag before it resolves it to a branch, so a
+    tag that shares the name of a branch would be compared, merged or published
+    in its place.
+    """
+    return f"refs/heads/{branch}"
 
 
 def written_branches(plan: dict[str, Any]) -> list[str]:
@@ -481,13 +493,247 @@ def require_no_operation(branch: str, directory: Path) -> None:
             )
 
 
+def _listed(*arguments: str, directory: Path | None = None) -> set[str]:
+    """Return the entries that one git command prints with `-z`.
+
+    A file name is any string of bytes. It is decoded the way Python decodes the
+    names on disk, so that a name that is not valid UTF-8 still names its file.
+    """
+    completed = subprocess.run(
+        ["git", "-C", str(directory or workspace_root()), *arguments],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        refusal = os.fsdecode(completed.stderr).strip()
+        raise PlanError(f"git {' '.join(arguments)} failed: {refusal}")
+    return {os.fsdecode(entry) for entry in completed.stdout.split(b"\0") if entry}
+
+
+def _tree_paths(tree: str) -> tuple[set[str], set[str]]:
+    """Return the paths of the files in *tree* and, apart from them, of its submodules."""
+    files: set[str] = set()
+    submodules: set[str] = set()
+    for entry in _listed("ls-tree", "-r", "-z", "--full-tree", tree):
+        head, path = entry.split("\t", 1)
+        (submodules if head.split()[1] == "commit" else files).add(path)
+    return files, submodules
+
+
+def _merged_tree(target: str, source: str) -> str:
+    """Return the tree that merging *source* into *target* gives, or an empty string.
+
+    Empty means that git cannot compute it: the two conflict, or this git is too
+    old.
+    """
+    merged = _git(workspace_root(), "merge-tree", "--write-tree", target, source)
+    return merged.stdout.split()[0] if merged.returncode == 0 else ""
+
+
+def _paths_the_run_brings(plan: dict[str, Any], top: Path) -> tuple[set[str], set[str]]:
+    """Return every path that the run writes a file at, and apart from those its submodules.
+
+    A merge or a squash writes the target and what merging the source into it
+    gives, so a file that the target stopped tracking is not written although the
+    source still has it. The source counts as a whole for a rebase, which checks
+    it out, and when git cannot compute the merge.
+
+    A rebase checks out each commit that it replays, so a file that one of them
+    adds and a later one removes is written too. Every path is relative to *top*,
+    the top of the checkout.
+    """
+    source = branch_reference(str(plan["source"]))
+    target = branch_reference(str(plan["target"]))
+    merged = _merged_tree(target, source)
+    trees = [target, merged] if merged else [target]
+    if not merged or plan["operation"] == REBASE:
+        trees.append(source)
+    files: set[str] = set()
+    submodules: set[str] = set()
+    for tree in trees:
+        tree_files, tree_submodules = _tree_paths(tree)
+        files |= tree_files
+        submodules |= tree_submodules
+    if plan["operation"] == REBASE:
+        onto, replayed = (source, target) if plan["direction"] == UPDATE else (target, source)
+        files |= _listed(
+            # With `log.showSignature`, git would print the check of a signature
+            # in front of a path.
+            "log", "--no-show-signature", "--format=", "--name-only", "--no-renames",
+            "--ignore-submodules=all", "-z", f"{onto}..{replayed}",
+            directory=top,
+        )
+    return files, submodules
+
+
+def _occupied(directory: Path, path: str) -> str:
+    """Return the part of *path* that is on disk in *directory*, or an empty string.
+
+    Git writes a file only after it has removed what is in its place: a file or
+    a link where one of the folders of *path* has to be, or whatever is at *path*
+    itself.
+    """
+    parts = Path(path).parts
+    for count in range(1, len(parts) + 1):
+        candidate = Path(*parts[:count])
+        # `os.lstat` and not `Path.is_file`, which in some Python versions
+        # answers False for a folder that may not be looked into.
+        try:
+            mode = os.lstat(directory / candidate).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+        if stat.S_ISLNK(mode) or stat.S_ISREG(mode):
+            return candidate.as_posix()
+    return path
+
+
+def _is_folder(found: Path) -> bool:
+    """Return whether *found* is a folder itself, and not a link to one."""
+    return found.is_dir() and not found.is_symlink()
+
+
+def _tracked_as(directory: Path, place: str, spellings: dict[str, str]) -> bool:
+    """Return whether *place* is a tracked file that the index spells with other letters.
+
+    A file system that does not tell upper case from lower case answers for both
+    spellings with the one file.
+    """
+    twin = spellings.get(place.casefold())
+    if twin is None or not os.path.lexists(directory / twin):
+        return False
+    return os.path.samestat(os.lstat(directory / place), os.lstat(directory / twin))
+
+
+def _entries_below(directory: Path, folder: str) -> set[str]:
+    """Return every file and link in *folder*, and every repository as one entry that ends in `/`.
+
+    Links are not followed and a repository is not read through. The folder is
+    read here, because git lists nothing below a folder that is inside another
+    repository.
+    """
+    if os.path.lexists(directory / folder / ".git"):
+        return {f"{folder}/"}
+    found: set[str] = set()
+    for parent, folders, files in os.walk(directory / folder):
+        below = Path(parent).relative_to(directory)
+        links = [name for name in folders if os.path.islink(os.path.join(parent, name))]
+        repositories = [
+            name
+            for name in folders
+            if name not in links and os.path.lexists(os.path.join(parent, name, ".git"))
+        ]
+        folders[:] = [name for name in folders if name not in links + repositories]
+        found |= {(below / name).as_posix() for name in files + links}
+        found |= {f"{(below / name).as_posix()}/" for name in repositories}
+    return found
+
+
+def _submodules_replaced(directory: Path, paths: set[str]) -> list[str]:
+    """Return the submodules in the index of *directory* that a file of *paths* takes the place of.
+
+    A file takes it when it is at the path of the submodule or of a folder above it.
+    """
+    entries = (
+        entry.split("\t", 1)
+        for entry in _listed("ls-files", "--stage", "-z", directory=directory)
+    )
+    return [
+        path
+        for head, path in entries
+        if head.startswith("160000 ")
+        and (path in paths or any(parent.as_posix() in paths for parent in Path(path).parents))
+    ]
+
+
+def _own_in_submodule(directory: Path, submodule: str) -> set[str]:
+    """Return what only the folder of *submodule* holds, and would be deleted with it.
+
+    A `.git` folder in it is the only copy of its repository. A `.git` file points
+    to a repository that is kept elsewhere, so only the files that it does not
+    track are lost. A submodule that was never filled has no `.git`, and git run
+    there would answer for the outer repository.
+    """
+    repository = directory / submodule / ".git"
+    if repository.is_dir():
+        return {f"{submodule}/"}
+    if repository.is_file():
+        own = _listed("ls-files", "--others", "-z", directory=directory / submodule)
+        return {f"{submodule}/{path}" for path in own}
+    return _entries_below(directory, submodule) if _is_folder(directory / submodule) else set()
+
+
+def files_in_the_way(directory: Path, paths: set[str], submodules: set[str]) -> list[str]:
+    """Return the files in *directory* that git does not track there and that are at one of *paths*.
+
+    *directory* is the top of a checkout and *paths* are relative to it, because
+    a switch or a merge writes the whole checkout wherever it is started.
+
+    Git overwrites such a file without asking when it is ignored, and deletes it
+    when the checkout moves on. Only the places of *paths* that the index of
+    *directory* does not hold are looked at, so the cost follows the number of
+    tracked files; an ignored folder is read only when it is at the very place of
+    one of *paths*. A folder at the path of one of *submodules* stays as it is, so
+    only a file or a link is in the way of a submodule.
+
+    Git also removes the folder of a submodule in the index, without asking, when
+    it switches to a file in its place; what only that folder holds is in the way.
+    """
+    tracked = _listed("ls-files", "-z", directory=directory)
+    places = {_occupied(directory, path) for path in paths - tracked}
+    places |= {
+        place
+        for place in (_occupied(directory, path) for path in submodules - tracked)
+        if not _is_folder(directory / place)
+    }
+    places -= tracked | {""}
+    folders = sorted(place for place in places if _is_folder(directory / place))
+    entries = places.difference(folders)
+    for folder in folders:
+        entries |= _entries_below(directory, folder)
+    spellings = {path.casefold(): path for path in tracked}
+    found = {
+        entry
+        for entry in entries
+        if entry.removesuffix("/") not in tracked
+        and not _tracked_as(directory, entry.removesuffix("/"), spellings)
+    }
+    for submodule in _submodules_replaced(directory, paths):
+        found |= _own_in_submodule(directory, submodule)
+    return sorted(found)
+
+
+def require_nothing_in_the_way(plan: dict[str, Any], directory: Path) -> None:
+    """Refuse *plan* when writing in *directory* would overwrite a file git does not track there."""
+    top = Path(git("rev-parse", "--show-toplevel", directory=directory).rstrip("\n"))
+    brought = _paths_the_run_brings(plan, top)
+    try:
+        files = files_in_the_way(top, *brought)
+    except OSError as error:
+        folder = Path(error.filename).parent if error.filename else top
+        raise PlanError(
+            f"{folder} cannot be looked into ({error.strerror}), so the run cannot tell whether "
+            "it would overwrite a file there. Give yourself access to it, then run again. "
+            "Nothing was changed"
+        ) from error
+    if not files:
+        return
+    named = ", ".join(files[:_NAMED_FILES_IN_THE_WAY])
+    if len(files) > _NAMED_FILES_IN_THE_WAY:
+        named += f" and {len(files) - _NAMED_FILES_IN_THE_WAY} more"
+    raise PlanError(
+        f"{top} holds files that git does not track there, and the run would overwrite "
+        f"or delete them, because the run writes a file in the same place: {named}. Move them "
+        "out of that directory, then run again. Nothing was changed"
+    )
+
+
 def require_writable(plan: dict[str, Any]) -> None:
     """Refuse *plan* when it could not be written, before anyone is asked about it.
 
     Untracked files are not uncommitted changes: an Artalized workspace always
-    carries its own `.artalized/` directory, which the repository does not track,
-    and no merge or rebase touches a path git is not following. Only tracked
-    modifications can be lost by a supervised write, so only those refuse it.
+    carries its own `.artalized/` directory, which the repository does not track.
+    A merge or a rebase touches a path git is not following only when it writes
+    a file there, and only such a file refuses the write.
 
     An operation that is open where the write happens refuses it first: its
     message says what to finish, where the one about uncommitted changes would
@@ -507,6 +753,7 @@ def require_writable(plan: dict[str, Any]) -> None:
                 f"{directory} has uncommitted changes, and '{branch}' has to be written "
                 "there. Commit or stash them first"
             )
+        require_nothing_in_the_way(plan, directory)
 
 
 def require_no_conflict(plan: dict[str, Any]) -> None:
@@ -535,10 +782,12 @@ def _conflicting_files(plan: dict[str, Any]) -> list[str] | None:
     printing conflict markers into its diff, which is what the fallback reads.
     """
     repository = workspace_root()
+    target = branch_reference(str(plan["target"]))
+    source = branch_reference(str(plan["source"]))
     probe = _git(
         repository,
         "merge-tree", "--write-tree", "--name-only", "--no-messages",
-        plan["target"], plan["source"],
+        target, source,
     )
     if probe.returncode == 0:
         return None
@@ -548,12 +797,10 @@ def _conflicting_files(plan: dict[str, Any]) -> list[str] | None:
     if probe.returncode != _MERGE_TREE_USAGE_RETURNCODE:
         raise PlanError(f"conflict check failed: {probe.stderr.strip()}")
 
-    base = _git(repository, "merge-base", plan["target"], plan["source"])
+    base = _git(repository, "merge-base", target, source)
     if base.returncode != 0:
         raise PlanError(f"conflict check failed: {base.stderr.strip()}")
-    legacy = _git(
-        repository, "merge-tree", base.stdout.strip(), plan["target"], plan["source"]
-    )
+    legacy = _git(repository, "merge-tree", base.stdout.strip(), target, source)
     if legacy.returncode != 0:
         raise PlanError(f"conflict check failed: {legacy.stderr.strip()}")
     return [] if "<<<<<<<" in legacy.stdout else None

@@ -32,18 +32,22 @@ import merged_branches
 import pipeline_ops
 
 
-def _verdict(source: branch_topology.GitSource, name: str) -> tuple[str | None, str]:
-    """Return why *name* has to stay, or None when it can go, and how its parent took it."""
+def _verdict(source: branch_topology.GitSource, name: str) -> tuple[str, str | None, str]:
+    """Return the branch that *name* means, why it has to stay, and how its parent took it.
+
+    The reason is None when the branch can go.
+    """
     configuration = pipeline_ops.configuration()
     branch = branch_topology.resolve_branch_topology(source, configuration, name)
     if branch is None:
-        return "it does not exist", ""
+        return name, "it does not exist", ""
+    name = branch["name"]
     kept = merged_branches.reasons_to_keep(source, configuration).get(name)
     if kept is not None:
-        return f"it is {kept}", ""
+        return name, f"it is {kept}", ""
     parent = branch["parentId"]
     if parent is None:
-        return "it has no parent branch here", ""
+        return name, "it has no parent branch here", ""
     state = merged_branches.merge_state(source, branch, parent)
     reason = None
     taken = ""
@@ -54,15 +58,17 @@ def _verdict(source: branch_topology.GitSource, name: str) -> tuple[str | None, 
     elif state == merged_branches.MERGE_COMMIT:
         reason = _reason_of_dependents(source, configuration, name, parent)
         taken = f", whose commits {parent} has through a merge commit"
-    return reason, taken
+    return name, reason, taken
 
 
-def _verdict_or_doubt(source: branch_topology.GitSource, name: str) -> tuple[str | None, str]:
+def _verdict_or_doubt(
+    source: branch_topology.GitSource, name: str
+) -> tuple[str, str | None, str]:
     """Return the verdict on *name*; a branch that git cannot judge has to stay."""
     try:
         verdict = _verdict(source, name)
     except branch_topology.GitError as error:
-        verdict = f"git could not judge it: {error}", ""
+        verdict = name, f"git could not judge it: {error}", ""
     return verdict
 
 
@@ -106,8 +112,8 @@ def _clean_up(names: list[str]) -> list[str]:
     """Delete what may go of *names*, report each outcome, and return what stayed."""
     source = branch_topology.GitSource(pipeline_ops.workspace_root())
     kept = []
-    for name in names:
-        reason, taken = _verdict_or_doubt(source, name)
+    for requested in names:
+        name, reason, taken = _verdict_or_doubt(source, requested)
         commit = _delete(name) if reason is None else None
         if commit is not None:
             _report(

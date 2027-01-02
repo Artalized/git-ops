@@ -33,11 +33,18 @@ the merge or the rebase back would discard it -- git refuses, or more is staged
 than the run put there -- the operation is left open, the checkout is not
 switched, and the failure says how to end it. Untracked files are never removed.
 
+After a write that is done, the workspace goes back to where the run found it.
+When an operation was started there meanwhile, or git refuses the switch, the
+run still succeeds, leaves the checkout on the branch it wrote, and says so with
+the command that goes back.
+
 The write is held under the workspace's single write lock, because the working
 tree it moves is shared by every run against the workspace and the engine's run
 lane does not serialize them.
 """
 
+import contextlib
+import os
 import shlex
 import sys
 from dataclasses import dataclass
@@ -105,7 +112,11 @@ def _merged_tree(source: str, directory: Path) -> str:
     a conflict, or this git cannot compute it.
     """
     completed = pipeline_ops.git_status(
-        "merge-tree", "--write-tree", "HEAD", source, directory=directory
+        "merge-tree",
+        "--write-tree",
+        "HEAD",
+        pipeline_ops.branch_reference(source),
+        directory=directory,
     )
     return completed.stdout.split()[0] if completed.returncode == 0 else ""
 
@@ -240,6 +251,19 @@ def _enter(branch: str) -> Path:
     return directory
 
 
+def _named_for_git(branch: str, directory: Path) -> str:
+    """Return the name to give a git command that merges or rebases onto *branch*.
+
+    Git puts the name it is given into the message of a merge commit and into
+    its own messages, so the short name is kept where git reads it as the branch.
+    Where something else has that name too, a tag for example, git reads it as
+    that or calls it ambiguous, and the full name is given.
+    """
+    reference = pipeline_ops.branch_reference(branch)
+    named = _read("rev-parse", "--symbolic-full-name", branch, directory=directory)
+    return branch if named == reference else reference
+
+
 def _apply(plan: dict[str, object], started: list[StartedOperation]) -> None:
     """Run the git commands *plan* resolves to.
 
@@ -255,13 +279,17 @@ def _apply(plan: dict[str, object], started: list[StartedOperation]) -> None:
         directory = _enter(target)
         staged_tree = _merged_tree(source, directory)
         started.append(StartedOperation(pipeline_ops.MERGE, directory, target, staged_tree))
-        pipeline_ops.git("merge", "--no-ff", "--no-edit", source, directory=directory)
+        pipeline_ops.git(
+            "merge", "--no-ff", "--no-edit", _named_for_git(source, directory), directory=directory
+        )
         return
     if operation == pipeline_ops.SQUASH:
         directory = _enter(target)
         squash = StartedOperation(pipeline_ops.SQUASH, directory, target)
         started.append(squash)
-        pipeline_ops.git("merge", "--squash", source, directory=directory)
+        pipeline_ops.git(
+            "merge", "--squash", _named_for_git(source, directory), directory=directory
+        )
         squash.staged_tree = _read("write-tree", directory=directory)
         pipeline_ops.git(
             "commit", "--message", f"Integrate {source} (squashed)", directory=directory
@@ -270,14 +298,15 @@ def _apply(plan: dict[str, object], started: list[StartedOperation]) -> None:
     if plan["direction"] == pipeline_ops.UPDATE:
         directory = _enter(target)
         started.append(StartedOperation(pipeline_ops.REBASE, directory, target))
-        pipeline_ops.git("rebase", source, directory=directory)
+        pipeline_ops.git("rebase", _named_for_git(source, directory), directory=directory)
         return
     directory = _enter(source)
     rebase = StartedOperation(pipeline_ops.REBASE, directory, source)
     started.append(rebase)
-    pipeline_ops.git("rebase", target, directory=directory)
+    pipeline_ops.git("rebase", _named_for_git(target, directory), directory=directory)
     rebase.rebased_tip = _read("rev-parse", f"refs/heads/{source}", directory=directory)
-    pipeline_ops.git("merge", "--ff-only", source, directory=_enter(target))
+    landing = _enter(target)
+    pipeline_ops.git("merge", "--ff-only", _named_for_git(source, landing), directory=landing)
 
 
 def _rewritten_source(plan: dict[str, object]) -> str:
@@ -395,6 +424,56 @@ def _restore(
     return "; ".join(unrestored)
 
 
+def _left_on(restore_to: str, reason: str, first: str) -> str:
+    """Say where the workspace is after a write that is done, and how to go back."""
+    workspace = pipeline_ops.workspace_root()
+    command = f"git -C {shlex.quote(str(workspace))} checkout {shlex.quote(restore_to)}"
+    return (
+        f"the write is done, but the checkout in {workspace} is left on "
+        f"'{_position() or 'an unreadable HEAD'}' and was not put back on '{restore_to}', "
+        f"because {reason}. {first}, then run '{command}'"
+    )
+
+
+def _return_to(restore_to: str) -> str:
+    """Put the workspace back on *restore_to* after a write that is done.
+
+    Switching away from an operation that someone started meanwhile would end it
+    and carry its files along, so the checkout then stays where it is. Git can
+    also refuse the switch, for example over a file that was edited meanwhile.
+    The write stays done in both cases.
+
+    Returns an empty string, or a sentence about where the checkout is left.
+    """
+    if _position() == restore_to:
+        return ""
+    try:
+        operation = pipeline_ops.operation_in_progress(pipeline_ops.workspace_root())
+    except pipeline_ops.PlanError as error:
+        reason = f"git could not say whether an operation is open there ({_one_line(str(error))})"
+        return _left_on(restore_to, reason, "Look at that directory")
+    if operation:
+        reason = (
+            f"a {operation} was started there while the run was writing, and switching "
+            "branches would end it"
+        )
+        return _left_on(restore_to, reason, "Finish or abort it")
+    switched = pipeline_ops.git_status("checkout", restore_to)
+    if _position() == restore_to:
+        return ""
+    reason = f"git would not switch back ({_one_line(switched.stderr)})"
+    return _left_on(restore_to, reason, "Clear what is in the way")
+
+
+def _show_on_the_run(line: str) -> None:
+    """Print *line*, and show it on the run where the engine offers that."""
+    print(line, flush=True)
+    headline = os.environ.get("ARTALIZED_HEADLINE_FILE")
+    if headline:
+        with contextlib.suppress(OSError), Path(headline).open("a", encoding="utf-8") as stream:
+            stream.write(f"{line}\n")
+
+
 def _write(plan: dict[str, object]) -> None:
     """Apply *plan*, leaving the repository as it was found if it cannot land."""
     pipeline_ops.require_writable(plan)
@@ -403,7 +482,9 @@ def _write(plan: dict[str, object]) -> None:
     ]
     restore_to = _position()
     rewritten = _rewritten_source(plan)
-    source_tip = pipeline_ops.git("rev-parse", rewritten).strip() if rewritten else ""
+    source_tip = ""
+    if rewritten:
+        source_tip = pipeline_ops.git("rev-parse", pipeline_ops.branch_reference(rewritten)).strip()
 
     started: list[StartedOperation] = []
     try:
@@ -417,10 +498,12 @@ def _write(plan: dict[str, object]) -> None:
             ) from error
         raise
 
-    landed = pipeline_ops.git("rev-parse", "--short", str(plan["target"])).strip()
-    if pipeline_ops.workspace_root() in directories:
-        pipeline_ops.git_status("checkout", restore_to)
+    target = pipeline_ops.branch_reference(str(plan["target"]))
+    landed = pipeline_ops.git("rev-parse", "--short", target).strip()
+    left = _return_to(restore_to) if pipeline_ops.workspace_root() in directories else ""
     print(f"integrate: {plan['target']} is now at {landed}")
+    if left:
+        _show_on_the_run(f"integrate: {left}")
 
 
 def main() -> None:

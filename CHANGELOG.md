@@ -33,6 +33,14 @@
   other than a conflict, the run stops with git's own message; it used to start the agent. A
   second run in a checkout where a run is at work stops in its first step; it used to take over
   the first run, which then rebased the wrong branch
+- `land` and `update` say where they left the checkout when they cannot put it back after a write
+  that succeeded, and give the command that goes back. They used to end without a word, and a
+  merge that you had started in the meantime was dropped
+- `land` and `update` stop before they change anything when a file that git does not track, for
+  example an ignored one, is in the place of a file that the run writes. Git used to
+  overwrite or delete it
+- `land`, `update` and `clean-up` use the branch when a tag has the same name. `land` and `update`
+  used to say that the branch does not exist, or took another parent for it
 
 ## 0.1.0 - 2027-01-01
 
