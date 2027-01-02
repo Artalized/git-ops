@@ -32,7 +32,7 @@ pipeline:
       default: agent
     check_only:
       type: boolean
-      label: "Only report collisions and merge order"
+      label: "Only report text conflicts and merge order"
       source: external
       default: false
 

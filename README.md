@@ -86,7 +86,7 @@ which are `requirements` unless `.artalized/branch-ops.json` says otherwise:
 
 `integrate` works in any git repository. It first trial-merges each branch with the target and
 each pair of branches, and fixes the merge order: a branch that contains another comes after it,
-then fewest collisions, fewest changed files and name. It then merges on a new `artalized-integrate/...`
+then fewest text conflicts, fewest changed files and name. It then merges on a new `artalized-integrate/...`
 branch in a worktree of its own, tests after each merge and once on the final result, and
 fast-forwards the target only after you approve the report. Pushing is asked separately.
 
@@ -95,7 +95,7 @@ fast-forwards the target only after you approve the report. Pushing is asked sep
 | `branches` | The branches, separated by spaces, commas or lines |
 | `target_branch` | Default: `mainline_branch` in `.artalized/config.json`, else the repository's trunk |
 | `resolve` | `agent` (default) lets an agent repair a conflict or a failing merge; `off` sets the branch aside |
-| `check_only` | Stop after the collision and order report |
+| `check_only` | Stop after the report of text conflicts and merge order |
 
 Name your tests in `.artalized/integrate.json` and commit it to the target:
 
@@ -132,27 +132,51 @@ pipeline looks for a test command in `Makefile`, `package.json`, `pyproject.toml
 
 ## Install
 
-Each [release](https://github.com/Artalized/git-ops/releases) attaches `git-ops-<version>.tar.gz`
-and `git-ops-<version>.declaration.json`, a ready-to-copy declaration block signed with the
-Artalized publisher key.
+Run these commands in your repository, with the Artalized server running:
 
-1. Trust the Artalized publisher in your workspace's `.artalized/trusted-publishers.json`:
+```bash
+# 1. Register the repository with Artalized. Skip this line if you did that before, for example with
+#    `ai --register`.
+artalized project add
 
-   ```json
-   {
-     "version": 1,
-     "publishers": {
-       "artalized": {"name": "Artalized", "public_key": "ed25519:3vWMoiJD/Myt62mpFIuiBxyAkkWevVcnigIIzdTEMuQ="}
-     }
-   }
-   ```
+# 2. Trust the Artalized publisher key in this project.
+cat > "$(artalized project root)/trusted-publishers.json" <<'EOF'
+{
+  "version": 1,
+  "publishers": {
+    "artalized": {
+      "name": "Artalized",
+      "public_key": "ed25519:3vWMoiJD/Myt62mpFIuiBxyAkkWevVcnigIIzdTEMuQ="
+    }
+  }
+}
+EOF
 
-2. Add the release's declaration block to the `packs` list of `.artalized/dependencies.json`.
-3. Run `artalized-engine install-packs <workspace>`. The install verifies the sha256 and the
-   publisher signature before anything is unpacked, and records the signature as verified.
+# 3. Install the release and register its pipelines.
+artalized pack add https://github.com/Artalized/git-ops/releases/download/v0.1.0/git-ops-0.1.0.declaration.json
+```
 
-The manifest's `supported_artalized_version` names the platform releases the pack supports; an
-install on a platform outside that range is refused.
+`artalized pack add` checks the digest and the signature before anything is unpacked and prints
+`signature of artalized verified`. Now `ai commit` runs `git-ops:commit`. The AI steps of the pack
+use this machine's Claude Code login without a further command, because Artalized signed the
+release.
+
+If the project already has a `trusted-publishers.json`, add the `artalized` entry to it by hand
+instead of running step 2, which replaces the file.
+
+The address in step 3 is the declaration of a
+[release](https://github.com/Artalized/git-ops/releases). Each release attaches
+`git-ops-<version>.tar.gz` and `git-ops-<version>.declaration.json`, which is signed with the
+Artalized publisher key. The manifest's `supported_artalized_version` names the platform releases
+the pack supports; an install on a platform outside that range is refused.
+
+`artalized pack add git-ops`, with the name alone, asks a pack catalog instead of the
+release. The command line up to 0.1.1 has no catalog that answers unless you name one, so use the
+address there.
+[Adding a published pack](https://github.com/Artalized/artalized/blob/master/doc/configuration.md#adding-a-published-pack-artalized-pack-add)
+in the Artalized guide says when the name works.
+[Released packs](https://github.com/Artalized/artalized/blob/master/doc/installation.md#released-packs-git-ops-and-github-ops)
+covers a workspace that keeps its `.artalized` folder in the repository, for example in CI.
 
 ## Repository layout
 
@@ -170,13 +194,14 @@ uv run pytest
 - **Engine tests** validate the pipelines with the artalized engine and need `artalized_pipeline`
   importable, for example `uv run --with-editable <artalized checkout>/pipeline pytest`. They
   skip without it.
-- **Engine end-to-end runs** (`tests/test_git_*_e2e_engine.py`) additionally drive artalized's own
+- **Engine end-to-end runs** (`tests/test_*_e2e_engine.py`) additionally drive artalized's own
   e2e harness, so they need `ARTALIZED_CHECKOUT` set to an artalized source checkout and skip
   without it.
 
 ## Releasing
 
-Bump `version` in `manifest.json`, commit and push, then run:
+Bump `version` in `manifest.json`, put the new version in the address under
+[Install](#install), add its section to [CHANGELOG.md](CHANGELOG.md), commit and push, then run:
 
 ```bash
 ARTALIZED_CATALOG_URL=<catalog> ARTALIZED_CATALOG_TOKEN_FILE=<token file> release/release.py
@@ -187,8 +212,16 @@ private key is read from `ARTALIZED_PUBLISHER_KEY`, default
 `~/.artalized-secrets/artalized-publisher.key`, and never lives in a repository), creates the
 `v<version>` GitHub Release with both files attached, and republishes the pack's
 artalized-catalog entry. `release/release.py --dry-run` builds and signs without publishing;
-`release/release.py --catalog-only` resubmits an existing release to a catalog. GitHub Actions
-is not used yet; a tag-triggered workflow can call the same script.
+`release/release.py --catalog-only` resubmits an existing release to a catalog. Without
+`ARTALIZED_CATALOG_URL` or `--catalog-url`, the catalog step is skipped.
+
+A release is made with `release/release.py` on the maintainer's machine. GitHub Actions runs the
+tests on every pull request and on every push to `main`; it makes no release.
+
+## Changes and security
+
+[CHANGELOG.md](CHANGELOG.md) lists what each release changed. [SECURITY.md](SECURITY.md) says how
+to report a vulnerability privately.
 
 ## License
 

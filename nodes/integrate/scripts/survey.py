@@ -116,6 +116,13 @@ def _order(branches: dict[str, dict[str, Any]]) -> list[str]:
     return order
 
 
+def _text_conflicts(count: int) -> str:
+    """Say how many trial merges of a branch ended in a text conflict."""
+    if count == 0:
+        return "no text conflicts"
+    return f"{count} text conflict" if count == 1 else f"{count} text conflicts"
+
+
 def _report(target: str, branches: dict[str, dict[str, Any]], order: list[str]) -> str:
     lines = [f"Trial merges against '{target}' and between the branches:"]
     for name in sorted(branches):
@@ -126,16 +133,15 @@ def _report(target: str, branches: dict[str, dict[str, Any]], order: list[str]) 
             lines.append(f"- {name}: no text conflicts")
         else:
             for other, files in sorted(branch["collisions"].items()):
-                lines.append(f"- {name}: collides with {other} in {', '.join(sorted(files))}")
+                lines.append(f"- {name}: text conflict with {other} in {', '.join(sorted(files))}")
     lines.append("")
     lines.append("Merge order:")
     for position, name in enumerate(order, start=1):
         branch = branches[name]
         contains = f", contains {', '.join(branch['contains'])}" if branch["contains"] else ""
-        count = len(branch["collisions"])
-        collisions = f"{count} collisions" if count else "no text conflicts"
         lines.append(
-            f"{position}. {name} ({collisions}, {len(branch['files'])} changed files{contains})"
+            f"{position}. {name} ({_text_conflicts(len(branch['collisions']))}, "
+            f"{len(branch['files'])} changed files{contains})"
         )
     return "\n".join(lines)
 

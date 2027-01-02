@@ -167,7 +167,7 @@ def test_a_conflicting_branch_is_set_aside_and_a_later_one_continues(e2e_harness
     assert "### stale: set aside" in report and "### zeta: merged" in report
     assert "it conflicts in app.txt" in report
     assert "it contains stale, which was set aside" in report
-    assert "stale: collides with main in app.txt" in str(_output(result, "survey", "report"))
+    assert "stale: text conflict with main in app.txt" in str(_output(result, "survey", "report"))
     assert repository.git("rev-parse", "main") == before  # rejected
 
 
