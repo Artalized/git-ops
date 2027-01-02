@@ -361,6 +361,15 @@ class _ConflictResolvingFixture(ScriptedFixture):
             )
 
 
+class _EditingFixture(_ConflictResolvingFixture):
+    """Resolves the conflicts, then edits a tracked file the way a user does while a run works."""
+
+    def _resolve_conflicts(self) -> None:
+        super()._resolve_conflicts()
+        with (self._workspace_root / "readme.txt").open("a") as handle:
+            handle.write("edited during the run\n")
+
+
 class TestGitRebaseEngineRuntimeE2E:
     """The shipped rebase pipeline runs to completion under the engine."""
 
@@ -491,6 +500,37 @@ class TestGitRebaseEngineRuntimeE2E:
             "the resolved feature branch must be rebased on top of master, "
             f"i.e. master ({master_head}) must be an ancestor of HEAD ({local_head})"
         )
+
+    def test_a_change_made_during_the_run_survives_it(self, e2e_harness):
+        """An edit made in the checkout while the agent works is still there after the run."""
+        workspace = e2e_harness.workspace_root
+        feature, env = _seed_conflicting_git_repo(workspace)
+        pipeline_path = _install_rebase(e2e_harness)
+
+        result = e2e_harness.run(
+            "rebase",
+            pipeline_path,
+            scripted_fixture=_EditingFixture(
+                workspace_root=workspace,
+                env=env,
+                target_branch="master",
+                agent_router_routes={
+                    "route_rebase_result": "conflicts",
+                    "route_push_approval": "auto",
+                },
+                agent_outputs={"agent_rebase": json.dumps({"rebase_result": "conflicts"})},
+            ),
+            initial_inputs={"source_branch": feature, "target_branch": ""},
+        )
+
+        result.assert_complete()
+        result.assert_node_completed("push_to_remote")
+        assert _git(["branch", "--show-current"], cwd=workspace, env=env).stdout.strip() == feature
+        assert _git(["status", "--porcelain"], cwd=workspace, env=env).stdout == " M readme.txt\n"
+        assert (workspace / "readme.txt").read_text().endswith("edited during the run\n")
+        head = _git(["rev-parse", "HEAD"], cwd=workspace, env=env).stdout
+        assert _git(["rev-parse", f"origin/{feature}"], cwd=workspace, env=env).stdout == head
+        _git(["merge-base", "--is-ancestor", "origin/master", "HEAD"], cwd=workspace, env=env)
 
     def test_branch_open_in_a_worktree_is_rebased_there(self, e2e_harness):
         """The rebase runs in the worktree that holds the branch, not in the main checkout."""

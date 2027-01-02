@@ -15,6 +15,11 @@
   recognized test names only, or nothing
 - The notes of a release list what the release changed and give the install steps of the
   README, with `artalized pack add`. They used to give steps that the README no longer has
+- `rebase` keeps the changes you make in the checkout after the rebase has finished; its last step
+  used to discard changes to tracked files. While the rebase runs and conflicts are being
+  resolved, do not stage or edit files there. It stops when a merge, rebase, cherry-pick, revert or
+  bisect is in progress in the checkout, when you switched branches, or when the branch got new
+  commits during the run
 
 ## 0.1.0 - 2027-01-01
 

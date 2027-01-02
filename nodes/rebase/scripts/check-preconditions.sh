@@ -15,6 +15,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=_rebase-common.sh
+source "${SCRIPT_DIR}/_rebase-common.sh"
+
 # Stdin: JSON map {"source_branch": "<value-or-empty>",
 #                  "target_branch": "<value-or-empty>"} produced by the engine
 # from the pipeline's external `inputs:`, supplied by the caller at trigger
@@ -86,6 +90,15 @@ if [ "$(git branch --show-current)" != "${SOURCE_BRANCH}" ]; then
 fi
 cd "${RUN_DIRECTORY}"
 
+# The run switches branches in this working tree and rebases there. That would
+# cancel or abort an operation the caller has open in it, so stop before
+# anything is switched.
+OPERATION=$(operation_in_progress "${RUN_DIRECTORY}")
+if [ -n "${OPERATION}" ]; then
+    echo "PRECONDITION FAILED: a ${OPERATION} is in progress in '${RUN_DIRECTORY}'. Finish or abort it, then run rebase again." >&2
+    exit 1
+fi
+
 # Verify the working tree the rebase runs in is clean.
 if [ -n "$(git status --porcelain)" ]; then
     echo "PRECONDITION FAILED: working tree '${RUN_DIRECTORY}' is dirty. Commit or stash changes first." >&2
@@ -109,6 +122,16 @@ if [ "${COMMITS_AHEAD}" -eq 0 ]; then
     echo "PRECONDITION FAILED: '${SOURCE_BRANCH}' has no commits ahead of 'origin/${TARGET_BRANCH}'. Nothing to rebase." >&2
     exit 1
 fi
+
+# Record what the run starts from. The later steps compare the checkout with
+# this before they act, because the caller can change it while the run works.
+# Values are written with %q because the later steps `source` this file, and a
+# branch name may hold characters that the shell would act on.
+{
+    printf 'REBASE_SOURCE_BRANCH=%q\n' "${SOURCE_BRANCH}"
+    printf 'REBASE_SOURCE_TIP=%q\n' "$(git rev-parse HEAD)"
+    printf 'REBASE_TEMP_BRANCH=%q\n' "${SOURCE_BRANCH}-rebase"
+} >"$(rebase_state_file "${RUN_DIRECTORY}")"
 
 echo "Preconditions satisfied: source='${SOURCE_BRANCH}', target='${TARGET_BRANCH}', commits ahead=${COMMITS_AHEAD}, directory='${RUN_DIRECTORY}'."
 python3 - "${SOURCE_BRANCH}" "${TARGET_BRANCH}" "${RUN_DIRECTORY}" <<'PYTHON'

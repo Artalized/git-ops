@@ -50,6 +50,7 @@ def test_rebase_bundle_deploys_with_every_required_file(
         "node.yaml",
         "context.md",
         "contract.json",
+        "scripts/_rebase-common.sh",
         "scripts/check-preconditions.sh",
         "scripts/create-temp-branch.sh",
         "scripts/attempt-rebase.sh",

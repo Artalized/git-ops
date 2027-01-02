@@ -123,3 +123,34 @@ def test_readme_says_that_optimize_keeps_what_is_not_committed():
     assert "merge, rebase, cherry-pick, revert or bisect" in section
     changelog = " ".join(_document("CHANGELOG.md").split())
     assert "`optimize` keeps the changes you have not committed" in changelog
+
+
+def test_readme_says_that_rebase_keeps_what_is_not_committed():
+    section = " ".join(_section(README, "Rebasing a branch").split())
+    kept = "What you change in the checkout after the rebase has finished is kept as it is"
+    assert kept in section
+    while_running = "While the rebase runs and conflicts are being resolved, do not stage or edit"
+    assert f"{while_running} files in that checkout" in section
+    assert "merge, rebase, cherry-pick, revert or bisect" in section
+    assert "Your branch and your files then stay as they are" in section
+    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
+    kept = "`rebase` keeps the changes you make in the checkout after the rebase has finished"
+    assert kept in unreleased
+    while_running = "While the rebase runs and conflicts are being resolved, do not stage or edit"
+    assert f"{while_running} files there" in unreleased
+
+
+def test_the_rebase_agent_is_told_to_leave_work_that_is_not_its_own():
+    context = " ".join(_document("nodes/rebase/context.md").split())
+    assert "## Work that is not yours" in context
+    assert "to get rid of a change or a file that you did not make" in context
+    assert "`git rebase --abort` and `git rebase --skip` discard changes" in context
+    assert (
+        "Before every `git rebase --continue`, `--skip` and `--abort`, run `git status`" in context
+    )
+    assert "run none of them: leave the rebase as it is" in context
+
+
+def test_the_rebase_agent_rebases_without_moving_other_branches():
+    context = " ".join(_document("nodes/rebase/context.md").split())
+    assert "`git -c rebase.updateRefs=false rebase origin/<target_branch>`" in context

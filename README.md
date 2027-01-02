@@ -39,6 +39,23 @@ SSH, with your own SSH setup. When `origin` is an `https` address, `commit` make
 prints the push command for you, and `integrate` does the same after you approved the result. `rebase`
 and `optimize` fetch first, so they stop and name the address.
 
+## Rebasing a branch
+
+`rebase` works in the checkout that holds the branch: the project folder, or the worktree the
+branch is open in. It switches that checkout to the branch, builds the rebased commits on a branch
+named `<branch>-rebase`, and at the end moves your branch to them and deletes `<branch>-rebase`.
+
+It starts only in a checkout with nothing uncommitted and no untracked files, and it checks that
+again right before the rebase itself. What you change in the checkout after the rebase has
+finished is kept as it is, staged or not: the last step moves the branch without writing a file.
+While the rebase runs and conflicts are being resolved, do not stage or edit files in that
+checkout: an edit there can stop the run, and a staged file can end up in a rebased commit.
+
+It stops when a merge, rebase, cherry-pick, revert or bisect is in progress in the checkout, when
+you switched the checkout to another branch, or when the branch got new commits during the run.
+Your branch and your files then stay as they are, and the message says how to go back and run
+again.
+
 ## Rewriting a branch's history
 
 `optimize` replaces the commits of a branch with clean conventional commits that hold the same

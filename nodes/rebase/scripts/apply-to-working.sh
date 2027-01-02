@@ -15,23 +15,106 @@
 
 set -euo pipefail
 
-# The checkout that holds the branch: the workspace, or a linked worktree inside it.
-cd "${ARTALIZED_INPUT_directory}"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=_rebase-common.sh
+source "${SCRIPT_DIR}/_rebase-common.sh"
 
-# Derive source and temp branch names from the current branch.
-# We are on <source>-rebase at this point.
-TEMP_BRANCH=$(git branch --show-current)
-if [[ "${TEMP_BRANCH}" != *"-rebase" ]]; then
-    echo "ERROR: expected to be on a '*-rebase' branch, got '${TEMP_BRANCH}'." >&2
+# The checkout that holds the branch: the workspace, or a linked worktree inside it.
+RUN_DIRECTORY="${ARTALIZED_INPUT_directory}"
+cd "${RUN_DIRECTORY}"
+
+STATE_FILE=$(rebase_state_file "${RUN_DIRECTORY}")
+if [ ! -f "${STATE_FILE}" ]; then
+    echo "ERROR: state file not found at '${STATE_FILE}'. check-preconditions.sh must run first." >&2
     exit 1
 fi
-SOURCE_BRANCH="${TEMP_BRANCH%-rebase}"
+# shellcheck disable=SC1090
+source "${STATE_FILE}"
+SOURCE_BRANCH="${REBASE_SOURCE_BRANCH}"
+SOURCE_TIP="${REBASE_SOURCE_TIP}"
+TEMP_BRANCH="${REBASE_TEMP_BRANCH}"
 
-# Apply the rebased state to the working branch.
-git checkout "${SOURCE_BRANCH}" >&2
-git reset --hard "${TEMP_BRANCH}" -- >&2
+# Said before every `git branch -D` below: the rebased commits are unmerged, so
+# `-d` would refuse, and `-D` also takes what the caller committed on the branch.
+DELETE_WARNING="Commits you made on '${TEMP_BRANCH}' are deleted with it; copy them to another branch first."
 
-# Clean up the temp branch.
+# Look at the checkout as it is NOW, not as the first step found it: an agent
+# and other steps ran since, and the caller may have worked in it. Each
+# refusal below leaves every branch and every file as it is.
+OPERATION=$(operation_in_progress "${RUN_DIRECTORY}")
+if [ -n "${OPERATION}" ]; then
+    echo "ERROR: a ${OPERATION} is in progress in '${RUN_DIRECTORY}', so the rebase was not applied." >&2
+    if [ "${OPERATION}" = "rebase" ]; then
+        echo "Aborting a rebase discards uncommitted changes to tracked files; copy them elsewhere first." >&2
+    fi
+    echo "Your files and '${SOURCE_BRANCH}' are unchanged. Finish or abort it. ${DELETE_WARNING} To run rebase again, first go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -D ${TEMP_BRANCH}'." >&2
+    exit 1
+fi
+if [ "$(git branch --show-current)" != "${TEMP_BRANCH}" ]; then
+    echo "ERROR: '${RUN_DIRECTORY}' is on $(checked_out_description "${RUN_DIRECTORY}") and no longer on '${TEMP_BRANCH}', so the rebase was not applied." >&2
+    echo "Your files and '${SOURCE_BRANCH}' are unchanged. The rebased commits are on '${TEMP_BRANCH}'. ${DELETE_WARNING} To run rebase again, first delete it with 'git branch -D ${TEMP_BRANCH}'." >&2
+    exit 1
+fi
+if ! git show-ref --verify --quiet "refs/heads/${SOURCE_BRANCH}"; then
+    echo "ERROR: branch '${SOURCE_BRANCH}' no longer exists, so the rebase was not applied. The rebased commits are on '${TEMP_BRANCH}'." >&2
+    echo "If you renamed it, go back with 'git checkout <its new name>'. To bring it back as it was, run 'git checkout -b ${SOURCE_BRANCH} ${SOURCE_TIP}'." >&2
+    echo "${DELETE_WARNING} Then, before you run rebase again, delete it with 'git branch -D ${TEMP_BRANCH}'." >&2
+    exit 1
+fi
+# A branch that is checked out somewhere must not be moved under that checkout.
+OPEN_IN=$(git worktree list --porcelain | awk -v ref="branch refs/heads/${SOURCE_BRANCH}" '
+    /^worktree / { directory = substr($0, 10) }
+    $0 == ref { print directory; exit }
+')
+if [ -n "${OPEN_IN}" ]; then
+    echo "ERROR: '${SOURCE_BRANCH}' is now checked out in '${OPEN_IN}', so the rebase was not applied." >&2
+    echo "Your files and '${SOURCE_BRANCH}' are unchanged. The rebased commits are on '${TEMP_BRANCH}'. ${DELETE_WARNING} To run rebase again, first switch this checkout to another branch, or close the other worktree and run 'git checkout ${SOURCE_BRANCH}'. Then delete '${TEMP_BRANCH}' with 'git branch -D ${TEMP_BRANCH}'." >&2
+    exit 1
+fi
+# The rebase was built from SOURCE_TIP. A branch that has moved since then
+# holds commits the rebase does not have, so applying it would drop them.
+CURRENT_TIP=$(git rev-parse "refs/heads/${SOURCE_BRANCH}^{commit}")
+if [ "${CURRENT_TIP}" != "${SOURCE_TIP}" ]; then
+    echo "ERROR: '${SOURCE_BRANCH}' moved while rebase ran (it was at ${SOURCE_TIP}, it is now at ${CURRENT_TIP}), so the rebase was not applied." >&2
+    echo "Your files and '${SOURCE_BRANCH}' are unchanged. ${DELETE_WARNING} To run rebase again, first go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -D ${TEMP_BRANCH}'." >&2
+    exit 1
+fi
+
+# Apply the rebased state to the working branch without writing a file. The
+# checkout is on the temp branch, so its files and its index already are the
+# rebased ones. Only the source branch has to move to the same commit, and the
+# checkout has to be switched to it. Switching between two branches at one
+# commit changes no file and no index entry, so whatever is not committed in
+# this checkout, staged or not, stays exactly as it is.
+REBASED_TIP=$(git rev-parse HEAD)
+# The third argument makes git refuse the move when the branch is no longer
+# at SOURCE_TIP, so a commit made in this very moment is not lost.
+if ! git update-ref -m "rebase: apply the rebased commits" "refs/heads/${SOURCE_BRANCH}" "${REBASED_TIP}" "${SOURCE_TIP}" >&2; then
+    echo "ERROR: failed to move '${SOURCE_BRANCH}' to the rebased commits. Your files and '${SOURCE_BRANCH}' are unchanged." >&2
+    exit 1
+fi
+# The exit code does not say whether the switch happened: git returns that of a
+# failing post-checkout hook after it switched. So look at what is checked out.
+git checkout "${SOURCE_BRANCH}" -- >&2 || true
+if [ "$(git branch --show-current)" != "${SOURCE_BRANCH}" ]; then
+    # Take the move back, again only if the branch is still where this step put it.
+    if git update-ref -m "rebase: take the move back" "refs/heads/${SOURCE_BRANCH}" "${SOURCE_TIP}" "${REBASED_TIP}" >&2; then
+        echo "ERROR: '${RUN_DIRECTORY}' could not be switched to '${SOURCE_BRANCH}', so the rebase was not applied. Git's reason is above." >&2
+        echo "Your files and '${SOURCE_BRANCH}' are unchanged. The rebased commits are on '${TEMP_BRANCH}'." >&2
+    else
+        echo "ERROR: '${RUN_DIRECTORY}' could not be switched to '${SOURCE_BRANCH}', and the branch could not be moved back. Git's reasons are above." >&2
+        echo "'${SOURCE_BRANCH}' is at the rebased commits. Before the rebase it was at ${SOURCE_TIP}." >&2
+    fi
+    echo "Once the reason git gives is resolved, go back with 'git checkout ${SOURCE_BRANCH}'. ${DELETE_WARNING} To run rebase again, then delete it with 'git branch -D ${TEMP_BRANCH}'." >&2
+    exit 1
+fi
+
+# Clean up the temp branch and the record of this run.
 git branch -D "${TEMP_BRANCH}" >&2
+rm -f "${STATE_FILE}"
 
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "The uncommitted changes in '${RUN_DIRECTORY}' were kept as they are." >&2
+fi
+echo "'${SOURCE_BRANCH}' was at ${SOURCE_TIP} before the rebase." >&2
 echo "Applied rebased state to '${SOURCE_BRANCH}' and deleted '${TEMP_BRANCH}'."
