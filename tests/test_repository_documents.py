@@ -108,3 +108,11 @@ def test_integrate_is_described_with_text_conflicts_only():
     assert "collision" not in pipeline.lower()
     assert "text conflicts" in README
     assert "text conflicts" in pipeline
+
+
+def test_readme_says_that_optimize_keeps_what_is_not_committed():
+    section = " ".join(_section(README, "Rewriting a branch's history").split())
+    assert "What you have not committed stays as it is, staged or not" in section
+    assert "merge, rebase, cherry-pick, revert or bisect" in section
+    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
+    assert "`optimize` keeps the changes you have not committed" in unreleased

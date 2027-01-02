@@ -19,6 +19,7 @@
 #     worktree, reads/writes the same file)
 #   - target-ref resolution that tolerates a repository with no `origin` remote
 #   - a checked-out-elsewhere guard
+#   - detection of a git operation in progress on a branch
 #
 # No `set -e` here; callers own their own shell options.
 
@@ -85,10 +86,59 @@ for line in sys.stdin:
 
 # Absolute path of the caller's own worktree top level (the working tree the
 # pipeline scripts run in). Used to distinguish "source branch is checked out in
-# MY tree" (allowed — apply fast-forwards it) from "checked out in ANOTHER
+# MY tree" (allowed — apply moves only the ref) from "checked out in ANOTHER
 # worktree" (refused).
 caller_worktree_path() {
     git rev-parse --show-toplevel
+}
+
+# Print the name of the git operation that is in progress on <branch> in the
+# working tree at <worktree>, or nothing when there is none. A merge, a
+# cherry-pick, a revert and `git am` work on the branch that is checked out. A
+# rebase and a bisect detach HEAD, so the branch they work on is read from
+# what they recorded when they started. Moving the branch while one of them is
+# open would leave it pointing at history that is no longer on the branch.
+# A bisect of <branch> is reported first: another operation can be stopped on
+# top of the HEAD it detached, and would otherwise hide it.
+#
+# Args: $1 = working tree path, $2 = branch name.
+operation_in_progress_on_branch() {
+    local worktree="$1"
+    local branch="$2"
+    local git_dir
+    git_dir=$(git -C "${worktree}" rev-parse --absolute-git-dir)
+    local bisect_branch
+    bisect_branch=$(cat "${git_dir}/BISECT_START" 2>/dev/null || true)
+    if [[ -f "${git_dir}/BISECT_LOG" && "${bisect_branch#refs/heads/}" == "${branch}" ]]; then
+        printf 'bisect\n'
+        return 0
+    fi
+    local operation=""
+    local operation_branch
+    operation_branch=$(git -C "${worktree}" branch --show-current)
+
+    if [[ -d "${git_dir}/rebase-merge" ]]; then
+        operation="rebase"
+        operation_branch=$(cat "${git_dir}/rebase-merge/head-name" 2>/dev/null || true)
+    elif [[ -f "${git_dir}/rebase-apply/head-name" ]]; then
+        operation="rebase"
+        operation_branch=$(cat "${git_dir}/rebase-apply/head-name")
+    elif [[ -d "${git_dir}/rebase-apply" ]]; then
+        operation="patch series (git am)"
+    elif [[ -f "${git_dir}/MERGE_HEAD" ]]; then
+        operation="merge"
+    elif git -C "${worktree}" rev-parse --verify --quiet CHERRY_PICK_HEAD >/dev/null; then
+        operation="cherry-pick"
+    elif git -C "${worktree}" rev-parse --verify --quiet REVERT_HEAD >/dev/null; then
+        operation="revert"
+    elif [[ -d "${git_dir}/sequencer" ]]; then
+        operation="cherry-pick or revert"
+    fi
+
+    operation_branch="${operation_branch#refs/heads/}"
+    if [[ -n "${operation}" && "${operation_branch}" == "${branch}" ]]; then
+        printf '%s\n' "${operation}"
+    fi
 }
 
 # Reclaim a leftover scratch worktree + temp branch from a PRIOR optimize run

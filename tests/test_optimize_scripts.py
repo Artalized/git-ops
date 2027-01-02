@@ -34,6 +34,7 @@ scripts directly with crafted inputs:
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -388,7 +389,7 @@ class TestGitOptimizeWorktreeIsolation:
 
     def test_full_rewrite_when_caller_stands_on_source(self, git_repo):
         """Optimizing the branch the caller is currently standing on is allowed:
-        the rewrite still runs in a scratch worktree and apply fast-forwards the
+        the rewrite still runs in a scratch worktree and apply moves the
         caller's branch to the (content-identical) optimized history without
         changing any working-tree file."""
         local, feature, env = git_repo
@@ -896,7 +897,7 @@ class TestGitOptimizeLightweightStrategy:
 
     def test_lightweight_rewrite_when_caller_stands_on_source(self, git_repo):
         """Mirrors test_full_rewrite_when_caller_stands_on_source
-        — the SOURCE_IN_CALLER_TREE=1 apply path works on the lightweight
+        — the apply path for a checked-out source branch works on the lightweight
         strategy too, leaving working-tree content unchanged."""
         local, feature, env = git_repo
         assert _git(["branch", "--show-current"], cwd=local).stdout.strip() == feature
@@ -1133,3 +1134,318 @@ class TestRouteApprovalScript:
             input_text="",
         )
         assert result.stdout.strip().splitlines()[-1] == "auto"
+
+
+def _run_until_apply(local, env, source_branch, strategy):
+    """Drive check → create → capture → reset → execute → validate → verify and
+    stop before apply-to-working.sh, where a run waits for its approval."""
+    payload = json.dumps(
+        {
+            "source_branch": source_branch,
+            "target_branch": "",
+            "mode": "default",
+            "strategy": strategy,
+        }
+    )
+    _run(["bash", _script("check-preconditions.sh")], cwd=local, input_text=payload, env=env)
+    _run(["bash", _script("create-side-branch.sh")], cwd=local, input_text="", env=env)
+    _run(["bash", _script("capture-pre-tree.sh")], cwd=local, input_text="", env=env)
+    _run(["bash", _script("reset-to-target.sh")], cwd=local, input_text=_PLAN, env=env)
+    executed = _run(["bash", _script("execute-plan.sh")], cwd=local, input_text=_PLAN, env=env)
+    _run(["bash", _script("validate-commits.sh")], cwd=local, input_text=executed.stdout, env=env)
+    _run(["bash", _script("verify-tree-integrity.sh")], cwd=local, input_text="{}", env=env)
+
+
+def _apply(local, env):
+    return _run(
+        ["bash", _script("apply-to-working.sh")], cwd=local, input_text="{}", env=env, check=False
+    )
+
+
+def _check(local, env, source_branch):
+    return _run(
+        ["bash", _script("check-preconditions.sh")],
+        cwd=local,
+        input_text=json.dumps({"source_branch": source_branch, "mode": "default"}),
+        env=env,
+        check=False,
+    )
+
+
+def _make_uncommitted_changes(local: Path) -> None:
+    """Leave one change of every kind in the working tree and the index, plus a stash."""
+    (local / "readme.txt").write_text("put aside\n")
+    _git(["stash"], cwd=local)
+    (local / ".git" / "info" / "exclude").write_text("*.log\n")
+    (local / "ui.py").write_text("def login_form(): return 'not staged'\n")
+    (local / "db.py").write_text("def create_schema(): return 'staged'\n")
+    (local / "staged_new.py").write_text("def added(): pass\n")
+    _git(["add", "db.py", "staged_new.py"], cwd=local)
+    _git(["rm", "--quiet", "auth_helper.py"], cwd=local)
+    (local / "untracked.txt").write_text("not tracked\n")
+    (local / "ignored.log").write_text("ignored\n")
+
+
+def _uncommitted_state(local: Path) -> dict:
+    """Everything of the caller's that a run must leave as it found it."""
+    return {
+        "status": _git(["status", "--porcelain", "--ignored"], cwd=local).stdout,
+        "staged": _git(["diff", "--cached"], cwd=local).stdout,
+        "not staged": _git(["diff"], cwd=local).stdout,
+        "untracked": (local / "untracked.txt").read_text(),
+        "ignored": (local / "ignored.log").read_text(),
+        "stash": _git(["stash", "list", "--format=%H"], cwd=local).stdout,
+    }
+
+
+def _rewritten_subjects(local: Path, feature: str) -> list[str]:
+    return _git(["log", "--format=%s", f"master..{feature}"], cwd=local).stdout.splitlines()
+
+
+_REWRITTEN = [
+    "feat(db): add database schema with migrations",
+    "feat(auth): add login form with validation",
+]
+
+
+def _start_operation(local: Path, feature: str, operation: str) -> None:
+    """Leave *operation* open on *feature*: every one of them stops on a conflict in ui.py."""
+    _git(["checkout", "-b", "other", "master"], cwd=local)
+    (local / "ui.py").write_text("def login_form(): return 'other'\n")
+    _git(["add", "ui.py"], cwd=local)
+    _git(["commit", "-m", "other login form"], cwd=local)
+    _git(["checkout", feature], cwd=local)
+    commands = {
+        "merge": ["merge", "other"],
+        "cherry-pick": ["cherry-pick", "other"],
+        "revert": ["revert", "--no-edit", f"{feature}~4"],
+        "rebase": ["rebase", "other"],
+    }
+    if operation == "bisect":
+        _git(["bisect", "start", feature, "master"], cwd=local)
+        return
+    if operation == "revert":
+        (local / "ui.py").write_text("def login_form(): return 'changed later'\n")
+        _git(["commit", "-am", "change the login form"], cwd=local)
+    stopped = _git(commands[operation], cwd=local, check=False)
+    assert stopped.returncode != 0, f"the {operation} was expected to stop on a conflict"
+
+
+class TestOptimizeKeepsUncommittedWork:
+    """A run moves the branch and nothing else: what the caller has not committed stays."""
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_uncommitted_changes_survive_optimizing_the_checked_out_branch(
+        self, git_repo, strategy
+    ):
+        local, feature, env = git_repo
+        _make_uncommitted_changes(local)
+        before = _uncommitted_state(local)
+
+        _run_full_rewrite(local, env, source_branch=feature, strategy=strategy)
+
+        assert _uncommitted_state(local) == before
+        assert _git(["branch", "--show-current"], cwd=local).stdout.strip() == feature
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_changes_made_while_the_run_waits_survive(self, git_repo, strategy):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        _make_uncommitted_changes(local)
+        before = _uncommitted_state(local)
+
+        applied = _apply(local, env)
+
+        assert applied.returncode == 0, applied.stderr
+        assert _uncommitted_state(local) == before
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+
+    @pytest.mark.parametrize("operation", ["merge", "cherry-pick", "revert", "rebase", "bisect"])
+    def test_an_operation_in_progress_stops_the_run_before_anything_changes(
+        self, git_repo, operation
+    ):
+        local, feature, env = git_repo
+        _start_operation(local, feature, operation)
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+        status = _git(["status"], cwd=local).stdout
+
+        result = _run(
+            ["bash", _script("check-preconditions.sh")],
+            cwd=local,
+            input_text=json.dumps({"source_branch": feature, "mode": "default"}),
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert f"a {operation} is in progress on '{feature}'" in result.stderr
+        assert "Finish or abort it, then run optimize again." in result.stderr
+        assert "Your branch and your files are unchanged." in result.stderr
+        assert not _state_path(local).exists()
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip
+        assert _git(["status"], cwd=local).stdout == status
+
+    def test_an_operation_on_another_branch_does_not_stop_the_run(self, git_repo):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "merge")
+        _git(["merge", "--abort"], cwd=local)
+        _git(["checkout", "other"], cwd=local)
+        assert _git(["merge", feature], cwd=local, check=False).returncode != 0
+
+        _run_until_apply(local, env, feature, "lightweight")
+        applied = _apply(local, env)
+
+        assert applied.returncode == 0, applied.stderr
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+        assert (local / ".git" / "MERGE_HEAD").exists()
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_an_operation_started_during_the_run_stops_the_apply(self, git_repo, strategy):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        _start_operation(local, feature, "merge")
+        (local / "ui.py").write_text("def login_form(): return 'resolved by hand'\n")
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode != 0
+        assert f"a merge is in progress on '{feature}'" in applied.stderr
+        assert "Your branch and your files are unchanged." in applied.stderr
+        assert (local / ".git" / "MERGE_HEAD").exists()
+        assert (local / "ui.py").read_text() == "def login_form(): return 'resolved by hand'\n"
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_a_commit_made_during_the_run_stops_the_apply(self, git_repo, strategy):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        (local / "late.py").write_text("def late(): pass\n")
+        _git(["add", "late.py"], cwd=local)
+        _git(["commit", "-m", "late work"], cwd=local)
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode != 0
+        assert f"'{feature}' moved while optimize ran" in applied.stderr
+        assert "Run optimize again." in applied.stderr
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip
+        assert (local / "late.py").exists()
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_switching_branches_during_the_run_leaves_the_other_branch_alone(
+        self, git_repo, strategy
+    ):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        _git(["checkout", "master"], cwd=local)
+        (local / "readme.txt").write_text("changed on master, not committed\n")
+        master = _git(["rev-parse", "master"], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode == 0, applied.stderr
+        assert _git(["rev-parse", "master"], cwd=local).stdout == master
+        assert _git(["branch", "--show-current"], cwd=local).stdout.strip() == "master"
+        assert (local / "readme.txt").read_text() == "changed on master, not committed\n"
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+
+    @pytest.mark.parametrize("switched", [False, True])
+    def test_the_summary_says_that_only_the_branch_moved(self, git_repo, switched):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, "lightweight")
+        if switched:
+            _git(["checkout", "master"], cwd=local)
+        assert _apply(local, env).returncode == 0
+
+        summary = _run(["bash", _script("summarize.sh")], cwd=local, input_text="{}", env=env)
+
+        assert "Working tree  : untouched; only the branch moved" in summary.stdout
+
+    def test_a_commit_made_just_before_the_ref_move_is_not_dropped(self, git_repo, tmp_path):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, "lightweight")
+        _git(["checkout", "master"], cwd=local)
+        late = _git(
+            ["commit-tree", f"{feature}^{{tree}}", "-p", feature, "-m", "late work"], cwd=local
+        ).stdout.strip()
+        # A `git` that moves the source branch when apply lists the worktrees,
+        # which is after its first look at the branch tip.
+        real_git = shutil.which("git")
+        shim = tmp_path / "shim" / "git"
+        shim.parent.mkdir()
+        shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1 $2" = "worktree list" ]; then\n'
+            f'    "{real_git}" update-ref "refs/heads/{feature}" {late}\n'
+            "fi\n"
+            f'exec "{real_git}" "$@"\n'
+        )
+        shim.chmod(0o755)
+
+        applied = _apply(local, {**env, "PATH": f"{shim.parent}{os.pathsep}{env['PATH']}"})
+
+        assert applied.returncode != 0
+        assert f"'{feature}' moved while optimize ran" in applied.stderr
+        assert _git(["rev-parse", feature], cwd=local).stdout.strip() == late
+
+    def test_a_bisect_is_reported_although_a_cherry_pick_stopped_on_top_of_it(self, git_repo):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "bisect")
+        assert _git(["cherry-pick", "other"], cwd=local, check=False).returncode != 0
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert f"a bisect is in progress on '{feature}'" in result.stderr
+
+    def test_a_patch_series_in_progress_stops_the_run(self, git_repo, tmp_path):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "merge")
+        _git(["merge", "--abort"], cwd=local)
+        patches = tmp_path / "patches"
+        _git(["format-patch", "-1", "other", "-o", str(patches)], cwd=local)
+        patch = next(patches.iterdir())
+        assert _git(["am", str(patch)], cwd=local, check=False).returncode != 0
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert f"a patch series (git am) is in progress on '{feature}'" in result.stderr
+
+    def test_an_unfinished_series_of_cherry_picks_stops_the_run(self, git_repo):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "merge")
+        _git(["merge", "--abort"], cwd=local)
+        _git(["checkout", "other"], cwd=local)
+        (local / "notes.txt").write_text("second\n")
+        _git(["add", "notes.txt"], cwd=local)
+        _git(["commit", "-m", "second commit to pick"], cwd=local)
+        _git(["checkout", feature], cwd=local)
+        assert _git(["cherry-pick", "other~1", "other"], cwd=local, check=False).returncode != 0
+        # Committing the resolution by hand leaves only the sequencer behind.
+        (local / "ui.py").write_text("def login_form(): return 'resolved'\n")
+        _git(["commit", "-am", "resolved"], cwd=local)
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert f"a cherry-pick or revert is in progress on '{feature}'" in result.stderr
+
+    def test_the_apply_refuses_a_commit_with_other_files(self, git_repo):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, "lightweight")
+        other_files = _git(
+            ["commit-tree", "master^{tree}", "-p", "master", "-m", "other files"], cwd=local
+        ).stdout.strip()
+        with _state_path(local).open("a") as state:
+            state.write(f"REBUILT_HEAD={other_files}\n")
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode != 0
+        assert "does not hold the same files" in applied.stderr
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip

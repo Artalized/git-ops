@@ -39,6 +39,17 @@ SSH, with your own SSH setup. When `origin` is an `https` address, `commit` make
 prints the push command for you, and `integrate` does the same after you approved the result. `rebase`
 and `optimize` fetch first, so they stop and name the address.
 
+## Rewriting a branch's history
+
+`optimize` replaces the commits of a branch with clean conventional commits that hold the same
+files. Only the commits change. What you have not committed stays as it is, staged or not, also
+when you are on the branch that is rewritten, and so do untracked files, ignored files and your
+stashes.
+
+It stops, and changes nothing of yours, when a merge, rebase, cherry-pick, revert or bisect is in
+progress on the branch, or when the branch got new commits during the run. Finish or abort the
+operation, then run `optimize` again.
+
 ## Landing and updating a branch
 
 `land` and `update` find the parent branch and the merge strategy from rules, so you only

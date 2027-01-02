@@ -4,6 +4,9 @@
 
 - `integrate` uses one name, "text conflicts", for what its first report shows: in the list of trial
   merges, in the merge order and in the label of the `check_only` input
+- `optimize` keeps the changes you have not committed when it rewrites the branch you are on; it
+  used to discard them. It stops when a merge, rebase, cherry-pick, revert or bisect is in progress
+  on that branch, or when the branch got new commits during the run
 
 ## 0.1.0 - 2027-01-01
 

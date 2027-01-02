@@ -352,6 +352,31 @@ class TestGitOptimizeEngineRuntimeE2E:
             env=env,
         ).stdout.strip(), "scratch branch must be cleaned up on rejection"
 
+    def test_uncommitted_changes_survive_the_run(self, e2e_harness):
+        """The run rewrites the checked-out branch and leaves what is not committed as it was."""
+        workspace = e2e_harness.workspace_root
+        feature, env = _seed_git_repo(workspace)
+        pipeline_path = _install_optimize(e2e_harness, approval_required=False)
+        (workspace / "ui.py").write_text("def login_form(): return 'not staged'\n")
+        (workspace / "db.py").write_text("def create_schema(): return 'staged'\n")
+        _git(["add", "db.py"], cwd=workspace, env=env)
+        not_staged = _git(["diff"], cwd=workspace, env=env).stdout
+        staged = _git(["diff", "--cached"], cwd=workspace, env=env).stdout
+        assert not_staged and staged
+        pre_tree = _git(["rev-parse", "HEAD^{tree}"], cwd=workspace, env=env).stdout.strip()
+
+        result = e2e_harness.run(
+            "optimize",
+            pipeline_path,
+            scripted_fixture=ScriptedFixture(agent_outputs={"agent_analyze_plan": _PLAN}),
+            initial_inputs={"source_branch": feature, "target_branch": "", "mode": "default"},
+        )
+
+        result.assert_complete()
+        assert _git(["diff"], cwd=workspace, env=env).stdout == not_staged
+        assert _git(["diff", "--cached"], cwd=workspace, env=env).stdout == staged
+        _assert_optimized(workspace, feature, env, pre_tree)
+
     def test_plan_is_read_from_the_recorded_output_not_the_closing_message(self, e2e_harness):
         """The agent is told its input and hands over its plan as a typed output.
 
