@@ -154,3 +154,25 @@ def test_the_rebase_agent_is_told_to_leave_work_that_is_not_its_own():
 def test_the_rebase_agent_rebases_without_moving_other_branches():
     context = " ".join(_document("nodes/rebase/context.md").split())
     assert "`git -c rebase.updateRefs=false rebase origin/<target_branch>`" in context
+
+
+def test_readme_says_what_land_update_and_optimize_leave_alone():
+    landing = " ".join(_section(README, "Landing and updating a branch").split())
+    assert (
+        "when a merge, rebase, cherry-pick, revert, patch series or bisect is in progress where "
+        "the branch is written" in landing
+    )
+    assert "takes back only the merge or rebase that it started itself" in landing
+    assert "A rebase can also conflict at a single commit" in landing
+    assert "everything is left in place" in landing
+    assert "2.38 for a merge and 2.40 for a rebase" in landing
+    assert "One case is not covered" not in landing
+    rewriting = " ".join(_section(README, "Rewriting a branch's history").split())
+    assert "For a branch that is only on `origin`, `optimize` stops in its first step" in rewriting
+    assert "A branch of your own with that name is never deleted" in rewriting
+    assert "`git worktree move`" in rewriting
+    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
+    assert "`land` and `update` stop when a merge" in unreleased
+    assert "`optimize` no longer deletes a branch of your own" in unreleased
+    assert "it leaves the merge or rebase in place and says how to end it" in unreleased
+    assert "is still discarded" not in unreleased

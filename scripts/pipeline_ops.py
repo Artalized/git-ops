@@ -58,6 +58,30 @@ WRITE_LOCK_NAME = "branch-ops-write.lock"
 _MERGE_TREE_CONFLICT_RETURNCODE = 1
 _MERGE_TREE_USAGE_RETURNCODE = 128
 
+# What git keeps in a working tree's git directory while an operation is open
+# there, with the name a refusal gives it. The first one found is named, so a
+# patch series is told apart from a rebase, and one cherry-pick from a series.
+_OPERATION_MARKERS = (
+    ("rebase-merge", "rebase"),
+    ("rebase-apply/applying", "patch series (git am)"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("sequencer", "cherry-pick or revert"),
+    ("BISECT_LOG", "bisect"),
+)
+
+# These two are refs, which git does not keep as files in every repository.
+_OPERATION_REFERENCES = ("CHERRY_PICK_HEAD", "REVERT_HEAD")
+
+# Where a rebase and a bisect record the branch they took HEAD off.
+_DETACHING_OPERATIONS = (
+    ("rebase-merge/head-name", "rebase"),
+    ("rebase-apply/head-name", "rebase"),
+    ("BISECT_START", "bisect"),
+)
+
 
 class PlanError(Exception):
     """An operation that cannot be resolved against this repository."""
@@ -373,6 +397,90 @@ def written_branches(plan: dict[str, Any]) -> list[str]:
     return [str(plan["target"])]
 
 
+def git_directory_of(directory: Path) -> Path:
+    """Return the git directory of the working tree at *directory*."""
+    return Path(git("rev-parse", "--absolute-git-dir", directory=directory).strip())
+
+
+def _marker_is_present(directory: Path, git_directory: Path, marker: str) -> bool:
+    """Return whether git keeps *marker* for the working tree at *directory*."""
+    if (git_directory / marker).exists():
+        return True
+    if marker not in _OPERATION_REFERENCES:
+        return False
+    return _git(directory, "rev-parse", "--verify", "--quiet", marker).returncode == 0
+
+
+def operation_in_progress(directory: Path) -> str:
+    """Return the name of the git operation that is open in *directory*, or an empty string.
+
+    A merge, a rebase, a cherry-pick, a revert, a patch series and a bisect each
+    belong to whoever started them. A run that switched the branch under one, or
+    that cleaned up after itself in the same working tree, would end it or leave
+    it pointing at the wrong branch.
+    """
+    git_directory = git_directory_of(directory)
+    names = [
+        name
+        for marker, name in _OPERATION_MARKERS
+        if _marker_is_present(directory, git_directory, marker)
+    ]
+    return names[0] if names else ""
+
+
+def _working_trees() -> list[Path]:
+    """Return every working tree of the repository that is present on disk."""
+    listed = [
+        Path(line.removeprefix("worktree "))
+        for line in git("worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ")
+    ]
+    return [directory for directory in listed if directory.is_dir()]
+
+
+def _operation_holding(branch: str, directory: Path) -> str:
+    """Return the operation in *directory* that took HEAD off *branch*, or an empty string.
+
+    A rebase and a bisect detach HEAD, so git no longer lists the branch as
+    checked out there, but it still refuses to check it out anywhere else.
+
+    A working tree whose git directory cannot be read holds nothing that can be
+    looked up; git itself still guards the branches it knows to be in use there.
+    """
+    found = _git(directory, "rev-parse", "--absolute-git-dir")
+    if found.returncode != 0:
+        return ""
+    git_directory = Path(found.stdout.strip())
+    names = []
+    for record, name in _DETACHING_OPERATIONS:
+        path = git_directory / record
+        if path.is_file() and path.read_text().strip().removeprefix("refs/heads/") == branch:
+            names.append(name)
+    return names[0] if names else ""
+
+
+def require_no_operation(branch: str, directory: Path) -> None:
+    """Refuse to write *branch* in *directory* while a git operation is open in the way.
+
+    Any operation that is open in *directory* counts, whatever branch it is on:
+    the write checks *branch* out there. A rebase or a bisect of *branch* counts
+    in every working tree.
+    """
+    operation = operation_in_progress(directory)
+    if operation:
+        raise PlanError(
+            f"a {operation} is in progress in {directory}, and '{branch}' has to be written "
+            "there. Finish or abort it, then run again. Nothing was changed"
+        )
+    for working_tree in _working_trees():
+        operation = _operation_holding(branch, working_tree)
+        if operation:
+            raise PlanError(
+                f"a {operation} of '{branch}' is in progress in {working_tree}. "
+                "Finish or abort it, then run again. Nothing was changed"
+            )
+
+
 def require_writable(plan: dict[str, Any]) -> None:
     """Refuse *plan* when it could not be written, before anyone is asked about it.
 
@@ -380,6 +488,10 @@ def require_writable(plan: dict[str, Any]) -> None:
     carries its own `.artalized/` directory, which the repository does not track,
     and no merge or rebase touches a path git is not following. Only tracked
     modifications can be lost by a supervised write, so only those refuse it.
+
+    An operation that is open where the write happens refuses it first: its
+    message says what to finish, where the one about uncommitted changes would
+    tell the user to stash the half of a merge.
     """
     for branch in written_branches(plan):
         directory = directory_of(branch)
@@ -389,6 +501,7 @@ def require_writable(plan: dict[str, Any]) -> None:
                 "write to. Switch that worktree to another branch, or run "
                 "'git worktree prune' if it no longer exists"
             )
+        require_no_operation(branch, directory)
         if git("status", "--porcelain", "--untracked-files=no", directory=directory).strip():
             raise PlanError(
                 f"{directory} has uncommitted changes, and '{branch}' has to be written "

@@ -18,6 +18,8 @@
 #     every node, whether running from the caller's tree or the scratch
 #     worktree, reads/writes the same file)
 #   - target-ref resolution that tolerates a repository with no `origin` remote
+#   - the scratch worktree path, and the test that tells optimize's own scratch
+#     branch from a branch of the user's that has the same name
 #   - a checked-out-elsewhere guard
 #   - detection of a git operation in progress on a branch
 #
@@ -44,22 +46,6 @@ resolve_target_ref() {
     fi
     if git rev-parse --verify --quiet "refs/heads/${target}" >/dev/null; then
         printf '%s\n' "${target}"
-        return 0
-    fi
-    return 1
-}
-
-# Resolve the source branch's starting ref. Prefers the local branch; falls
-# back to the remote-tracking ref. Prints the resolved ref on stdout; returns
-# non-zero when neither exists.
-resolve_source_ref() {
-    local source="$1"
-    if git rev-parse --verify --quiet "refs/heads/${source}" >/dev/null; then
-        printf '%s\n' "${source}"
-        return 0
-    fi
-    if git rev-parse --verify --quiet "refs/remotes/origin/${source}" >/dev/null; then
-        printf 'origin/%s\n' "${source}"
         return 0
     fi
     return 1
@@ -141,17 +127,71 @@ operation_in_progress_on_branch() {
     fi
 }
 
+# Absolute path of the scratch worktree for <temp branch>. It sits beside the
+# common git dir, so it never lands inside the caller's working tree, and only
+# optimize creates anything there.
+#
+# Args: $1 = temp branch name.
+scratch_worktree_path() {
+    local temp_branch="$1"
+    local common_dir
+    common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+    printf '%s/optimize-worktrees/%s\n' "${common_dir}" "${temp_branch}"
+}
+
+# Succeeds when <temp branch> is optimize's own scratch branch: the branch is
+# checked out in the scratch worktree, where only optimize puts one. A branch
+# with the same name that is anywhere else is the user's, and is never deleted.
+#
+# Args: $1 = temp branch name, $2 = scratch worktree path.
+scratch_branch_is_own() {
+    local temp_branch="$1"
+    local worktree_dir="$2"
+    local holding_worktree
+    holding_worktree=$(worktree_holding_branch "${temp_branch}")
+    [[ -n "${holding_worktree}" ]] || return 1
+    [[ "${holding_worktree}" == "${worktree_dir}" || "${holding_worktree}" -ef "${worktree_dir}" ]]
+}
+
+# Succeeds when a branch named <temp branch> exists that optimize did not
+# create. The run stops on it instead of deleting it.
+#
+# Args: $1 = temp branch name, $2 = scratch worktree path.
+scratch_name_is_taken() {
+    local temp_branch="$1"
+    local worktree_dir="$2"
+    git show-ref --verify --quiet "refs/heads/${temp_branch}" || return 1
+    ! scratch_branch_is_own "${temp_branch}" "${worktree_dir}"
+}
+
+# Say on stderr that the scratch name is taken and what to do about it.
+#
+# Args: $1 = message prefix, $2 = temp branch name.
+report_scratch_name_taken() {
+    local prefix="$1"
+    local temp_branch="$2"
+    echo "${prefix}: a branch named '${temp_branch}' exists and is not checked out in optimize's scratch worktree, so it is left as it is." >&2
+    echo "optimize needs that name for its scratch branch. Rename the branch with 'git branch -m ${temp_branch} <new-name>', or delete it with 'git branch -D ${temp_branch}' if it is a leftover of an earlier run that you do not need, then run optimize again. Nothing was changed." >&2
+}
+
 # Reclaim a leftover scratch worktree + temp branch from a PRIOR optimize run
 # that failed/aborted/timed out before cleanup ran. The scratch worktree and
-# `<source>-optimize` branch are throwaways — a stale leftover is always safe
-# to discard. Without this a failed run permanently bricks every subsequent run
-# at create-side-branch ("branch already exists"), masked as subprocess_died.
+# the `<source>-optimize` branch that is checked out in it are throwaways — a
+# stale leftover is always safe to discard. Without this a failed run
+# permanently bricks every subsequent run at create-side-branch ("branch
+# already exists"), masked as subprocess_died. The branch is deleted only when
+# it is optimize's own (see scratch_branch_is_own), which is decided before
+# the worktree that proves it is removed.
 # Idempotent: a no-op when nothing is left over.
 #
 # Args: $1 = temp branch name, $2 = scratch worktree path.
 reclaim_scratch_artifacts() {
     local temp_branch="$1"
     local worktree_dir="$2"
+    local branch_is_own="false"
+    if scratch_branch_is_own "${temp_branch}" "${worktree_dir}"; then
+        branch_is_own="true"
+    fi
 
     # Drop the registered worktree (handles the case where the source branch is
     # still checked out there, which would otherwise block the branch delete).
@@ -165,7 +205,7 @@ reclaim_scratch_artifacts() {
         rm -rf "${worktree_dir}" >&2 || true
     fi
     # Finally drop the leftover branch itself.
-    if git show-ref --verify --quiet "refs/heads/${temp_branch}"; then
+    if [[ "${branch_is_own}" == "true" ]] && git show-ref --verify --quiet "refs/heads/${temp_branch}"; then
         git branch -D "${temp_branch}" >&2 || true
     fi
 }

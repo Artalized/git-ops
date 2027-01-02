@@ -67,12 +67,32 @@ It stops, and changes nothing of yours, when a merge, rebase, cherry-pick, rever
 progress on the branch, or when the branch got new commits during the run. Finish or abort the
 operation, then run `optimize` again.
 
+The branch has to exist locally. For a branch that is only on `origin`, `optimize` stops in its
+first step and names the `git branch` command that creates it. By default the new commits are built
+on a scratch branch named `<branch>-optimize`, in a worktree inside `.git`, and `optimize` deletes
+that branch only while it is checked out there. A branch of your own with that name is never
+deleted: `optimize` stops in its first step and asks you to rename it. To keep commits that you made
+in the scratch worktree, rename its branch with `git branch -m` or move the worktree with
+`git worktree move` before the next run.
+
 ## Landing and updating a branch
 
 `land` and `update` find the parent branch and the merge strategy from rules, so you only
 name the branch. They stop before the tests and the review when the write is not possible: on a
-conflict, on uncommitted changes, or when a worktree is out of reach. A branch that is open in a
-worktree inside the project is written there. The result stays on your local branches.
+conflict, on uncommitted changes, when a merge, rebase, cherry-pick, revert, patch series or bisect
+is in progress where the branch is written, or when a worktree is out of reach. A branch that is
+open in a worktree inside the project is written there. The result stays on your local branches.
+
+The write looks again right before it starts, because an approval can take a while. A rebase can
+also conflict at a single commit although the two branches merge cleanly; that is found only during
+the write. When the write fails, it takes back only the merge or rebase that it started itself and
+puts your checkout back where it was, also when that was a detached HEAD. A change that you have not
+committed stays. When git cannot take the merge or rebase back without discarding such a change, or
+when more is staged than the run put there, everything is left in place, and the run names the
+directory and the command that ends it. When a change is only in the way of putting the checkout
+back, the run says where it left the checkout. The check of what is staged needs Git 2.38 for a
+merge and 2.40 for a rebase that stopped at a commit; with an older Git a staged change is discarded
+there.
 
 The AI review sees the commits, the changed files and the diff, up to about 60 KB. It is told which
 files were left out. For an update it judges whether the two branches clash, and does not review the

@@ -20,6 +20,14 @@
   resolved, do not stage or edit files there. It stops when a merge, rebase, cherry-pick, revert or
   bisect is in progress in the checkout, when you switched branches, or when the branch got new
   commits during the run
+- `land` and `update` stop when a merge, rebase, cherry-pick, revert, patch series or bisect is in
+  progress where they write; they used to switch the branch under it, and a failed run could abort
+  it. A failed run takes back only its own merge or rebase and puts a detached HEAD back on its
+  commit. When that would discard a change made in the meantime, it leaves the merge or rebase in
+  place and says how to end it
+- `optimize` no longer deletes a branch of your own that is named `<branch>-optimize`: it stops and
+  asks you to rename it. For a branch that exists only on `origin` it stops in its first step and
+  names the command that creates the local branch; it used to fail at the end
 
 ## 0.1.0 - 2027-01-01
 

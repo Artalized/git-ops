@@ -1449,3 +1449,111 @@ class TestOptimizeKeepsUncommittedWork:
         assert applied.returncode != 0
         assert "does not hold the same files" in applied.stderr
         assert _git(["rev-parse", feature], cwd=local).stdout == tip
+
+
+def _make_own_branch_with_the_scratch_name(local: Path, feature: str) -> str:
+    """Create `<feature>-optimize` as a branch of the user's, with a commit of its own.
+
+    Returns the commit it points at. The caller stays on *feature*.
+    """
+    _git(["checkout", "-b", f"{feature}-optimize", "master"], cwd=local)
+    (local / "mine.py").write_text("def mine(): pass\n")
+    _git(["add", "mine.py"], cwd=local)
+    _git(["commit", "-m", "feat: work of my own"], cwd=local)
+    _git(["checkout", feature], cwd=local)
+    return _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip()
+
+
+class TestOptimizeLeavesOtherBranchesAlone:
+    """optimize deletes only the scratch branch it made, and rewrites only a local branch."""
+
+    def test_a_branch_of_the_user_with_the_scratch_name_stops_the_run(self, git_repo):
+        local, feature, env = git_repo
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert (
+            f"PRECONDITION FAILED: a branch named '{feature}-optimize' exists and is not checked "
+            "out in optimize's scratch worktree, so it is left as it is." in result.stderr
+        )
+        assert f"git branch -m {feature}-optimize <new-name>" in result.stderr
+        assert f"delete it with 'git branch -D {feature}-optimize'" in result.stderr
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+        assert not (local / ".git" / "optimize-worktrees").exists()
+
+    def test_create_side_branch_keeps_a_branch_that_appeared_after_the_first_step(self, git_repo):
+        local, feature, env = git_repo
+        assert _check(local, env, feature).returncode == 0
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        result = _run(
+            ["bash", _script("create-side-branch.sh")],
+            cwd=local,
+            input_text="",
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert f"ERROR: a branch named '{feature}-optimize' exists" in result.stderr
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+
+    def test_cleanup_keeps_a_branch_that_is_not_in_the_scratch_worktree(self, git_repo):
+        local, feature, env = git_repo
+        assert _check(local, env, feature).returncode == 0
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        result = _run(
+            ["bash", _script("cleanup-side-branch.sh")],
+            cwd=local,
+            input_text="{}",
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert (
+            f"branch '{feature}-optimize' is not checked out in optimize's scratch worktree"
+            in result.stderr
+        )
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+
+    def test_the_lightweight_strategy_does_not_need_the_scratch_name(self, git_repo):
+        local, feature, env = git_repo
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        _run_full_rewrite(local, env, source_branch=feature, strategy="lightweight")
+
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_a_source_branch_that_is_only_on_origin_stops_the_run_in_the_first_step(
+        self, git_repo, strategy
+    ):
+        local, feature, env = git_repo
+        _git(["checkout", "master"], cwd=local)
+        _git(["branch", "-D", feature], cwd=local)
+        _state_path(local).unlink(missing_ok=True)
+
+        result = _run(
+            ["bash", _script("check-preconditions.sh")],
+            cwd=local,
+            input_text=json.dumps(
+                {"source_branch": feature, "mode": "default", "strategy": strategy}
+            ),
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert (
+            f"PRECONDITION FAILED: source branch '{feature}' exists on origin but not locally"
+            in result.stderr
+        )
+        assert f"git branch {feature} origin/{feature}" in result.stderr
+        assert not _state_path(local).exists()
+        assert not (local / ".git" / "optimize-worktrees").exists()
+        assert _git(["branch", "--list", f"{feature}*"], cwd=local).stdout.strip() == ""

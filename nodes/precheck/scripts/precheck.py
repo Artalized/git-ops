@@ -16,8 +16,9 @@
 """Resolve the operation the run will perform, and dry-run it.
 
 Nothing here writes to the repository. The node emits the resolved plan for the
-tests to act on. It fails on everything that would stop the write later -- a
-conflict, uncommitted changes, a worktree out of reach -- so that no review runs
+tests to act on. It fails on what can be seen beforehand to stop the write -- a
+conflict between the two branches, uncommitted changes, a git operation that is
+open where the write happens, a worktree out of reach -- so that no review runs
 and nobody is asked for an approval that cannot help. The engine reads a script
 node's typed outputs from the file it names, not from stdout.
 """

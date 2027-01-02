@@ -20,7 +20,10 @@
 # so this script never checks out the source branch in the caller's tree, no
 # longer requires the caller's tree to be clean, and tolerates a repository
 # with no `origin` remote:
-#   - resolves source_branch to a ref (local branch preferred, origin fallback)
+#   - refuses a source_branch that is not a local branch, and says how to
+#     create it when it exists on origin
+#   - refuses when a branch of the user's already has the name of the scratch
+#     branch, `<source>-optimize` (worktree-isolated strategy only)
 #   - refuses when source_branch is checked out in another linked worktree
 #   - refuses when a merge, rebase, cherry-pick, revert or bisect is in
 #     progress on source_branch in the caller's tree
@@ -141,8 +144,25 @@ else
     fi
 fi
 
-if ! SOURCE_REF=$(resolve_source_ref "${SOURCE_BRANCH}"); then
-    echo "PRECONDITION FAILED: source branch '${SOURCE_BRANCH}' does not exist locally or on origin." >&2
+# optimize rewrites a local branch. A branch that exists only on origin has
+# nothing to move at the end, so the run stops here and not after the rewrite.
+if ! git show-ref --verify --quiet "refs/heads/${SOURCE_BRANCH}"; then
+    if git show-ref --verify --quiet "refs/remotes/origin/${SOURCE_BRANCH}"; then
+        echo "PRECONDITION FAILED: source branch '${SOURCE_BRANCH}' exists on origin but not locally, and optimize rewrites a local branch." >&2
+        echo "Create it with 'git branch ${SOURCE_BRANCH} origin/${SOURCE_BRANCH}', then run optimize again. Nothing was changed." >&2
+    else
+        echo "PRECONDITION FAILED: source branch '${SOURCE_BRANCH}' does not exist locally or on origin." >&2
+    fi
+    exit 1
+fi
+SOURCE_REF="${SOURCE_BRANCH}"
+
+# The worktree-isolated strategy builds the rewrite on a scratch branch named
+# `<source>-optimize`. A branch with that name that optimize did not create is
+# the user's: the run stops here and leaves it alone.
+TEMP_BRANCH="${SOURCE_BRANCH}-optimize"
+if [[ "${STRATEGY}" == "worktree-isolated" ]] && scratch_name_is_taken "${TEMP_BRANCH}" "$(scratch_worktree_path "${TEMP_BRANCH}")"; then
+    report_scratch_name_taken "PRECONDITION FAILED" "${TEMP_BRANCH}"
     exit 1
 fi
 

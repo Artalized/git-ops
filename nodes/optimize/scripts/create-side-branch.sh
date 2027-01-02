@@ -20,8 +20,9 @@
 # DEDICATED throwaway scratch worktree (git worktree add), leaving the caller's
 # working tree and current HEAD completely untouched. Every downstream rewrite
 # step runs inside that scratch worktree. The branch name is deliberately
-# distinct from rebase's "<source>-rebase". If the branch already exists OR the
-# scratch path is occupied the script exits non-zero.
+# distinct from rebase's "<source>-rebase". A leftover of an earlier run is
+# reclaimed first. A branch with that name that optimize did not create is the
+# user's: the script exits non-zero and leaves it as it is.
 #
 # lightweight: a deliberate no-op. No branch, no worktree, and nothing under
 # optimize-worktrees/ is created — the rewrite is built later as unreferenced
@@ -78,11 +79,17 @@ fi
 
 TEMP_BRANCH="${SOURCE_BRANCH}-optimize"
 
-# Place the scratch worktree alongside the common git dir so it never lands
+# The scratch worktree sits alongside the common git dir so it never lands
 # inside the caller's working tree. A name keyed on the source branch keeps it
 # discoverable.
-COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir)
-WORKTREE_DIR="${COMMON_DIR}/optimize-worktrees/${TEMP_BRANCH}"
+WORKTREE_DIR=$(scratch_worktree_path "${TEMP_BRANCH}")
+
+# check-preconditions.sh refuses this already; the branch can have been
+# created since.
+if scratch_name_is_taken "${TEMP_BRANCH}" "${WORKTREE_DIR}"; then
+    report_scratch_name_taken "ERROR" "${TEMP_BRANCH}"
+    exit 1
+fi
 
 # A leftover "${TEMP_BRANCH}" branch and/or scratch worktree means a PRIOR run
 # failed/aborted/timed out before cleanup-side-branch ran. Those artifacts are
