@@ -66,6 +66,13 @@ def test_releasing_says_where_the_tests_and_a_release_run():
     assert (PACK_ROOT / ".github" / "workflows" / "ci.yml").is_file()
 
 
+def test_releasing_says_what_the_release_notes_carry_and_when_nothing_is_published():
+    releasing = " ".join(_section(README, "Releasing").split())
+    assert "turn the `## Unreleased` heading of [CHANGELOG.md](CHANGELOG.md) into" in releasing
+    assert "the [Install](#install) section as it is written here" in releasing
+    assert "while it still lists changes under `## Unreleased`" in releasing
+
+
 def test_every_pattern_of_test_files_in_the_readme_matches_a_file():
     patterns = re.findall(r"`(tests/[^`]*\*[^`]*)`", README)
     assert all(list(PACK_ROOT.glob(pattern)) for pattern in patterns), patterns
@@ -114,5 +121,5 @@ def test_readme_says_that_optimize_keeps_what_is_not_committed():
     section = " ".join(_section(README, "Rewriting a branch's history").split())
     assert "What you have not committed stays as it is, staged or not" in section
     assert "merge, rebase, cherry-pick, revert or bisect" in section
-    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
-    assert "`optimize` keeps the changes you have not committed" in unreleased
+    changelog = " ".join(_document("CHANGELOG.md").split())
+    assert "`optimize` keeps the changes you have not committed" in changelog
