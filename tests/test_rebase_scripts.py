@@ -44,6 +44,10 @@ def workspace(tmp_path: Path) -> Path:
     checkout = tmp_path / "workspace"
     _git("init", "--quiet", "--bare", "-b", "master", str(remote), cwd=tmp_path)
     _git("init", "--quiet", "-b", "master", str(checkout), cwd=tmp_path)
+    # The node scripts run git themselves, so the identity cannot come from `_git` alone, and a
+    # test machine need not have one of its own.
+    _git("config", "user.name", "Test", cwd=checkout)
+    _git("config", "user.email", "test@test.com", cwd=checkout)
     _git("remote", "add", "origin", str(remote), cwd=checkout)
     (checkout / ".git" / "info" / "exclude").write_text(".worktrees/\n")
     (checkout / "base.txt").write_text("base")
