@@ -140,6 +140,26 @@ def test_readme_says_that_rebase_keeps_what_is_not_committed():
     assert f"{while_running} files there" in unreleased
 
 
+def test_readme_says_that_a_rebase_that_did_not_happen_fails_the_run():
+    section = " ".join(_section(README, "Rebasing a branch").split())
+    assert "A rebase that did not happen ends the run as failed, and nothing is pushed." in section
+    assert "the run stops with git's own message and does not start the agent" in section
+    assert "When the agent gives up on a conflict, your branch stays as it was." in section
+    assert "One run works in a checkout at a time." in section
+    assert "once the branch is gone the next run starts" in section
+    unreleased = " ".join(_document("CHANGELOG.md").split("\n## ")[1].split())
+    assert "`rebase` ends as failed when the rebase did not happen" in unreleased
+    assert "the run stops with git's own message; it used to start the agent" in unreleased
+    assert "A second run in a checkout where a run is at work stops in its first step" in unreleased
+
+
+def test_the_rebase_agent_is_told_that_giving_up_fails_the_run():
+    context = " ".join(_document("nodes/rebase/context.md").split())
+    assert "A rebase that you aborted or left as it is does not get applied or pushed" in context
+    assert "Never make the branch look rebased to avoid it" in context
+    assert "or because the rebase is still in progress" in context
+
+
 def test_the_rebase_agent_is_told_to_leave_work_that_is_not_its_own():
     context = " ".join(_document("nodes/rebase/context.md").split())
     assert "## Work that is not yours" in context

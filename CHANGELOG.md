@@ -28,6 +28,11 @@
 - `optimize` no longer deletes a branch of your own that is named `<branch>-optimize`: it stops and
   asks you to rename it. For a branch that exists only on `origin` it stops in its first step and
   names the command that creates the local branch; it used to fail at the end
+- `rebase` ends as failed when the rebase did not happen; it used to report success and push the
+  unchanged branch when the agent gave up on a conflict. When `git rebase` fails on something
+  other than a conflict, the run stops with git's own message; it used to start the agent. A
+  second run in a checkout where a run is at work stops in its first step; it used to take over
+  the first run, which then rebased the wrong branch
 
 ## 0.1.0 - 2027-01-01
 

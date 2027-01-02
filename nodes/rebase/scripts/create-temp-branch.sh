@@ -30,6 +30,9 @@ if [ ! -f "${STATE_FILE}" ]; then
 fi
 # shellcheck disable=SC1090
 source "${STATE_FILE}"
+if ! record_is_of_this_run "${RUN_DIRECTORY}"; then
+    exit 1
+fi
 SOURCE_BRANCH="${REBASE_SOURCE_BRANCH}"
 TEMP_BRANCH="${REBASE_TEMP_BRANCH}"
 

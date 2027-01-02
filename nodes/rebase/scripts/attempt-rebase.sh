@@ -31,6 +31,7 @@ if [ ! -f "${STATE_FILE}" ]; then
 fi
 # shellcheck disable=SC1090
 source "${STATE_FILE}" || exit 1
+record_is_of_this_run "${RUN_DIRECTORY}" || exit 1
 SOURCE_BRANCH="${REBASE_SOURCE_BRANCH}"
 TEMP_BRANCH="${REBASE_TEMP_BRANCH}"
 
@@ -67,19 +68,41 @@ fi
 # Run the rebase non-interactively. GIT_EDITOR=true prevents any editor prompt.
 # With rebase.updateRefs in the user's config, git would move the source branch
 # and other branches along; only the apply step may move the source branch.
-if GIT_EDITOR=true git -c rebase.updateRefs=false rebase "origin/${TARGET_BRANCH}" >/dev/null 2>&1; then
+# With rerere.autoUpdate, git would stage a remembered resolution, and the conflict would leave no unmerged file.
+REBASE_OUTPUT=$(GIT_EDITOR=true git -c rebase.updateRefs=false -c rerere.autoUpdate=false rebase "origin/${TARGET_BRANCH}" 2>&1)
+REBASE_EXIT_CODE=$?
+if [ "${REBASE_EXIT_CODE}" -eq 0 ]; then
     echo '{"status": "clean"}'
-else
+    exit 0
+fi
+
+# Git fails for more than a conflict: a target that does not exist, no
+# committer identity, a hook that refuses, a lock that is held. Only a rebase
+# that git stopped in the middle with unmerged files is a conflict, and only
+# that goes to the agent. Look before the abort, which clears both signs.
+STOPPED_IN=$(operation_in_progress "${RUN_DIRECTORY}")
+UNMERGED=$(git diff --name-only --diff-filter=U)
+
+print_what_git_said() {
+    echo "Git said:" >&2
+    # Git ends its progress lines with a carriage return.
+    tr '\r' '\n' <<<"${REBASE_OUTPUT}" | sed 's/^/  /' >&2
+}
+
+if [ "${STOPPED_IN}" = "rebase" ]; then
     # `git rebase --abort` resets the tracked files, so a change that the caller
     # made while the rebase ran would go with it. Git leaves only conflicted
     # files unstaged; any other such file is the caller's. A change that the
     # caller has staged cannot be told apart and is not seen here.
     CHANGED_BY_CALLER=$(comm -23 \
         <(git diff --name-only --ignore-submodules=all | sort -u) \
-        <(git diff --name-only --diff-filter=U | sort -u))
+        <(sort -u <<<"${UNMERGED}"))
     if [ -n "${CHANGED_BY_CALLER}" ]; then
         echo "ERROR: git rebase stopped, and files without a conflict have changes in '${RUN_DIRECTORY}':" >&2
         sed 's/^/  /' <<<"${CHANGED_BY_CALLER}" >&2
+        if [ -z "${UNMERGED}" ]; then
+            print_what_git_said
+        fi
         echo "The rebase was not aborted, because aborting it discards these changes. Copy them elsewhere, then run:" >&2
         echo "  git rebase --abort" >&2
         echo "  git checkout ${SOURCE_BRANCH}" >&2
@@ -87,6 +110,32 @@ else
         echo "Then run rebase again." >&2
         exit 1
     fi
-    git rebase --abort 2>/dev/null || true
-    echo '{"status": "conflicts"}'
+    ABORT_OUTPUT=$(git rebase --abort 2>&1) || true
 fi
+STILL_OPEN=$(operation_in_progress "${RUN_DIRECTORY}")
+
+if [ "${STOPPED_IN}" = "rebase" ] && [ -n "${UNMERGED}" ] && [ -z "${STILL_OPEN}" ]; then
+    echo '{"status": "conflicts"}'
+    exit 0
+fi
+
+if [ -z "${UNMERGED}" ]; then
+    echo "ERROR: git rebase failed, and not on a conflict, so the rebase was not done and not handed to the agent." >&2
+    print_what_git_said
+else
+    echo "ERROR: git rebase stopped on a conflict, and the attempt could not be aborted, so the rebase was not handed to the agent." >&2
+fi
+if [ -n "${STILL_OPEN}" ]; then
+    echo "The rebase that this run started is still open, because git could not abort it:" >&2
+    sed 's/^/  /' <<<"${ABORT_OUTPUT}" >&2
+    echo "'${SOURCE_BRANCH}' is unchanged. Once the reason git gives is resolved, go back with:" >&2
+    echo "  git rebase --abort" >&2
+    echo "  git checkout ${SOURCE_BRANCH}" >&2
+    echo "  git branch -d ${TEMP_BRANCH}" >&2
+    echo "Then run rebase again." >&2
+    echo "If 'git rebase --abort' still fails then, because the rebase was left half made (as on a full disk), 'git rebase --quit' removes it." >&2
+else
+    print_way_back
+    echo "Resolve what git reports before you run rebase again." >&2
+fi
+exit 1

@@ -62,3 +62,9 @@ Your job ends the moment the rebase reaches a clean state, or you abort it, or y
 is for the reason above. Do not check out
 the original branch, do not reset anything onto it, and do not push. Those steps run in
 dedicated pipeline nodes downstream of you, each behind their own approval gate.
+
+A rebase that you aborted or left as it is does not get applied or pushed: the next step stops,
+because the branch is not on top of the target or because the rebase is still in progress, and
+the run ends as failed. That is the right outcome for a conflict you could not resolve. Never
+make the branch look rebased to avoid it: do not skip or drop a commit, and do not move the
+branch onto the target by any other means.

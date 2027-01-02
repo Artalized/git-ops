@@ -30,9 +30,14 @@ if [ ! -f "${STATE_FILE}" ]; then
 fi
 # shellcheck disable=SC1090
 source "${STATE_FILE}"
+if ! record_is_of_this_run "${RUN_DIRECTORY}"; then
+    exit 1
+fi
 SOURCE_BRANCH="${REBASE_SOURCE_BRANCH}"
 SOURCE_TIP="${REBASE_SOURCE_TIP}"
 TEMP_BRANCH="${REBASE_TEMP_BRANCH}"
+TARGET_BRANCH="${REBASE_TARGET_BRANCH}"
+TARGET_TIP="${REBASE_TARGET_TIP}"
 
 # Said before every `git branch -D` below: the rebased commits are unmerged, so
 # `-d` would refuse, and `-D` also takes what the caller committed on the branch.
@@ -80,13 +85,34 @@ if [ "${CURRENT_TIP}" != "${SOURCE_TIP}" ]; then
     exit 1
 fi
 
+# A rebase that happened left the copy on top of the target. When the agent
+# gave up and aborted, the copy is where the run made it, and moving the
+# branch to it and pushing would report a rebase that did not happen. The
+# target is judged by the commit the first step saw, so that a later fetch that
+# adds commits does not fail a good rebase. A target that was rewritten and
+# fetched during the run does fail it, also after a rebase onto the new one.
+REBASED_TIP=$(git rev-parse HEAD)
+if ! git merge-base --is-ancestor "${TARGET_TIP}" "${REBASED_TIP}"; then
+    echo "ERROR: '${SOURCE_BRANCH}' was not rebased: '${TEMP_BRANCH}' is not on top of 'origin/${TARGET_BRANCH}' (${TARGET_TIP}). Nothing was applied and nothing is pushed." >&2
+    if ! git merge-base --is-ancestor "${TARGET_TIP}" "origin/${TARGET_BRANCH}" 2>/dev/null; then
+        echo "'origin/${TARGET_BRANCH}' no longer contains that commit: it was rewritten while the run worked, so a rebase onto the new target fails this check too." >&2
+    fi
+    # `git branch -d` deletes the copy only when it has no commit of its own.
+    if [ "${REBASED_TIP}" = "${SOURCE_TIP}" ]; then
+        echo "'${TEMP_BRANCH}' holds the same commits as '${SOURCE_BRANCH}': the rebase was given up. When conflicts were being resolved, the report of that step names the files." >&2
+        echo "Your files and '${SOURCE_BRANCH}' are unchanged. To run rebase again, first go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -d ${TEMP_BRANCH}'." >&2
+    else
+        echo "Your files and '${SOURCE_BRANCH}' are unchanged. ${DELETE_WARNING} To run rebase again, first go back with 'git checkout ${SOURCE_BRANCH}' and 'git branch -D ${TEMP_BRANCH}'." >&2
+    fi
+    exit 1
+fi
+
 # Apply the rebased state to the working branch without writing a file. The
 # checkout is on the temp branch, so its files and its index already are the
 # rebased ones. Only the source branch has to move to the same commit, and the
 # checkout has to be switched to it. Switching between two branches at one
 # commit changes no file and no index entry, so whatever is not committed in
 # this checkout, staged or not, stays exactly as it is.
-REBASED_TIP=$(git rev-parse HEAD)
 # The third argument makes git refuse the move when the branch is no longer
 # at SOURCE_TIP, so a commit made in this very moment is not lost.
 if ! git update-ref -m "rebase: apply the rebased commits" "refs/heads/${SOURCE_BRANCH}" "${REBASED_TIP}" "${SOURCE_TIP}" >&2; then
@@ -117,4 +143,8 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     echo "The uncommitted changes in '${RUN_DIRECTORY}' were kept as they are." >&2
 fi
 echo "'${SOURCE_BRANCH}' was at ${SOURCE_TIP} before the rebase." >&2
-echo "Applied rebased state to '${SOURCE_BRANCH}' and deleted '${TEMP_BRANCH}'."
+if [ "${REBASED_TIP}" = "${SOURCE_TIP}" ]; then
+    echo "'${SOURCE_BRANCH}' was already on top of 'origin/${TARGET_BRANCH}', so no commit changed. Deleted '${TEMP_BRANCH}'."
+else
+    echo "Applied rebased state to '${SOURCE_BRANCH}' and deleted '${TEMP_BRANCH}'."
+fi

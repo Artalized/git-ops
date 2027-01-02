@@ -56,6 +56,16 @@ you switched the checkout to another branch, or when the branch got new commits 
 Your branch and your files then stay as they are, and the message says how to go back and run
 again.
 
+A rebase that did not happen ends the run as failed, and nothing is pushed. When `git rebase`
+fails on something other than a conflict, such as a missing committer identity, a hook that
+refuses or a lock that is held, the run stops with git's own message and does not start the
+agent. When the agent gives up on a conflict, your branch stays as it was.
+
+One run works in a checkout at a time. A second run stops in its first step, with nothing
+changed, for as long as the `<branch>-rebase` branch of the first exists. A run that stopped
+leaves that branch behind: the message names the commands that go back, and once the branch is
+gone the next run starts.
+
 ## Rewriting a branch's history
 
 `optimize` replaces the commits of a branch with clean conventional commits that hold the same

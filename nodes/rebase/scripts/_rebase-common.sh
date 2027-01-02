@@ -17,6 +17,7 @@
 # sometimes an approval lie between the first step and the last. So every step
 # looks at the checkout again before it acts, with what is defined here:
 #   - the file in which the first step records what the run started from
+#   - the id of the run, by which a step knows that record as its own
 #   - detection of a git operation in progress in a working tree
 #   - the name of what a working tree has checked out, for messages
 #
@@ -32,6 +33,60 @@ rebase_state_file() {
     local git_dir
     git_dir=$(git -C "${directory}" rev-parse --absolute-git-dir)
     printf '%s/artalized-rebase.state\n' "${git_dir}"
+}
+
+# Print the id of the run that this step belongs to, or nothing when the engine
+# gave none. A run that continues a failed run has a run id of its own, but
+# names the run it continues in ARTALIZED_RETRY_BUDGET_RUN_ID, so it finds the
+# record of that run as its own.
+rebase_run_id() {
+    printf '%s\n' "${ARTALIZED_RETRY_BUDGET_RUN_ID:-${ARTALIZED_RUN_ID:-}}"
+}
+
+# Print the value that the state file <file> records under <name>, or nothing
+# when it does not record one. The file may be anything, so it is not run: the
+# value is taken from its line and the quoting of `printf %q` is undone.
+#
+# Args: $1 = state file, $2 = variable name.
+recorded_value() {
+    local state_file="$1"
+    local name="$2"
+    local value
+    value=$(sed -n "s/^${name}=//p" "${state_file}" 2>/dev/null | tail -n 1) || value=""
+    # %q writes $'...' for characters that the locale cannot print.
+    if [[ "${value}" == \$\'*\' ]]; then
+        value="${value:2:${#value}-3}"
+        printf '%b\n' "${value//\\\'/\'}"
+    else
+        sed 's/\\\(.\)/\1/g' <<<"${value}"
+    fi
+}
+
+# Succeed when the state file that the caller has sourced is the record of this
+# run. Otherwise say why not and fail; the caller then stops. With two ids that
+# differ, another run has written its own record over this run's, and this run
+# would go on with that run's branch.
+#
+# Args: $1 = working tree path.
+record_is_of_this_run() {
+    local directory="$1"
+    local run_id
+    run_id=$(rebase_run_id)
+    if [[ -z "${run_id}" ]]; then
+        echo "ERROR: the engine provided no run id to this step, so it cannot tell whether the record in '${directory}' is its own. It stopped and changed nothing more." >&2
+        return 1
+    fi
+    if [[ -z "${REBASE_RUN_ID:-}" ]]; then
+        echo "ERROR: the record of the run in '${directory}' names no run id, so it may be incomplete and this step cannot tell whose it is. It stopped and changed nothing more." >&2
+        echo "Run rebase again; its first step says what to clear, if anything." >&2
+        return 1
+    fi
+    if [[ "${REBASE_RUN_ID}" == "${run_id}" ]]; then
+        return 0
+    fi
+    echo "ERROR: another rebase run, of '${REBASE_SOURCE_BRANCH:-}', started in '${directory}' after this run, so this run stopped and changed nothing more." >&2
+    echo "Wait for that run to end, then run rebase again." >&2
+    return 1
 }
 
 # Print the name of the git operation that is in progress in the working tree
