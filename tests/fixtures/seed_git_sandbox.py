@@ -16,11 +16,11 @@
 """Seed the demo workspace's sandbox git repository with optimizable history.
 
 The demo workspace doubles as a sandbox git repository that the git-ops
-``rebase`` / ``optimize`` pipelines operate on. For the demo to satisfy
-the TRD's "Demo Is the Living Reference" rule, that sandbox must carry real,
-sub-optimal history worth optimizing — otherwise ``check-preconditions.sh``
-fails ``Nothing to optimize.`` for every source/target combination and the
-optimize pipeline cannot run end-to-end (bug-005).
+``rebase`` / ``optimize`` pipelines operate on. For the demo to show the
+pipelines at work, that sandbox must carry real, sub-optimal history worth
+optimizing — otherwise ``check-preconditions.sh`` fails ``Nothing to
+optimize.`` for every source/target combination and the optimize pipeline
+cannot run end-to-end.
 
 This script builds a realistic branch topology rooted at ``main``:
 
@@ -33,9 +33,9 @@ This script builds a realistic branch topology rooted at ``main``:
                   agent_analyze_plan node can squash/reword into clean
                   Conventional Commits.
 
-The optimize node scripts (arch-002 redesign) resolve the target against a
-local branch when no ``origin`` remote exists, so no remote is required — the
-sandbox is intentionally local-only, mirroring a fresh clone-less workspace.
+The optimize node scripts resolve the target against a local branch when no
+``origin`` remote exists, so no remote is required — the sandbox is
+intentionally local-only, mirroring a fresh clone-less workspace.
 
 Idempotent: re-running on an already-seeded sandbox is a no-op (detected by the
 presence of the ``feature/payments`` branch carrying commits ahead of develop).
@@ -187,8 +187,8 @@ def seed_sandbox(workspace: Path) -> None:
         _git(["commit", "-m", message], cwd=workspace, env=env)
 
     # Leave the working tree on develop so the caller's checkout is NOT the
-    # source branch — exercising the arch-002 "caller stands on an unrelated
-    # branch" scratch-worktree path on a demo run.
+    # source branch — exercising the "caller stands on an unrelated branch"
+    # scratch-worktree path on a demo run.
     _git(["checkout", TARGET_BRANCH], cwd=workspace, env=env)
 
     ahead = _commits_ahead(SOURCE_BRANCH, TARGET_BRANCH, workspace, env)

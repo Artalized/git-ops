@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The git-ops nodes that reach origin declare the access they need (REQ-SECURITY-012).
+"""The git-ops nodes that reach origin declare the access they need.
 
 Once a run captures the workspace origin, a sandboxed script node reaches origin only through the
 git publish broker, and a node that declares ``capabilities.publish_branch`` (one named branch,

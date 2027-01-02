@@ -135,6 +135,11 @@ def _run_status(result) -> str:
     return result.identity_store.get_run(result.run_id)["end_status"] or "completed"
 
 
+def _run_message(result) -> str:
+    """The message a node ended the run with, which a client and the command line display."""
+    return result.identity_store.get_run(result.run_id)["end_message"] or ""
+
+
 def test_a_clean_set_is_merged_and_the_target_fast_forwarded_on_approval(e2e_harness, repository):
     repository.base()
     repository.branch("alpha", {"alpha.txt": "a\n"})
@@ -167,7 +172,7 @@ def test_a_conflicting_branch_is_set_aside_and_a_later_one_continues(e2e_harness
     assert "### stale: set aside" in report and "### zeta: merged" in report
     assert "it conflicts in app.txt" in report
     assert "it contains stale, which was set aside" in report
-    assert "stale: collides with main in app.txt" in str(_output(result, "survey", "report"))
+    assert "stale: text conflict with main in app.txt" in str(_output(result, "survey", "report"))
     assert repository.git("rev-parse", "main") == before  # rejected
 
 
@@ -510,6 +515,25 @@ def test_a_run_that_cannot_ask_approves_nothing(e2e_harness, repository):
     result.assert_complete()
     assert "### alpha: merged" in str(_output(result, "verify_final", "report"))
     assert "alpha.txt" not in repository.files("main")
+    left = repository.git("branch", "--list", "artalized-integrate/*").strip()
+    assert left and "alpha.txt" in repository.files(left)
+    message = _run_message(result)
+    assert "'main' is unchanged" in message
+    assert "could not ask for approval" in message
+    assert f"left on the branch '{left}'" in message
+
+
+def test_a_run_that_cannot_ask_and_merges_nothing_names_no_branch(e2e_harness, repository):
+    repository.base()
+    repository.branch("bad", {"bad.txt": "broken\n"})
+
+    result = _integrate(e2e_harness, "bad", non_interactive="true")
+
+    result.assert_complete()
+    assert "Nothing to integrate; 'main' stays as it is." in _report(result)
+    assert _run_message(result) == ""
+    assert _output(result, "verify_final", "integration_branch") == ""
+    assert repository.git("branch", "--list", "artalized-integrate/*") == ""
 
 
 def test_a_run_that_cannot_ask_stops_without_a_committed_test_list(e2e_harness, repository):
@@ -709,6 +733,88 @@ def test_a_conflicting_test_file_keeps_the_tests_of_both_sides(
     report = _report(result)
     assert "### beta: set aside" in report and reason in report
     assert "It changes test files: tests/test_app.py" in report
+
+
+def test_a_repaired_test_file_is_marked_in_the_report(e2e_harness, repository):
+    base = "def test_base():\n    pass\n"
+    repository.base({"tests/test_app.py": base})
+    for side in ("alpha", "beta"):
+        repository.branch(side, {"tests/test_app.py": f"{base}def test_{side}():\n    pass\n"})
+    kept = f"{base}def test_alpha():\n    pass\ndef test_beta():\n    pass\n"
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", {"tests/test_app.py": kept})
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert (
+        "In tests/test_app.py only recognized test names were checked, "
+        "and their assertions are not compared: read this diff.\n```diff"
+    ) in section
+
+
+def test_a_repair_of_unrecognized_tests_is_not_called_kept_by_name(e2e_harness, repository):
+    def java(*methods: str) -> str:
+        body = "".join(f"    void {method}() {{}}\n" for method in methods)
+        return f"class AppTest {{\n{body}}}\n"
+
+    repository.base({"src/AppTest.java": java("base")})
+    for side in ("alpha", "beta"):
+        repository.branch(side, {"src/AppTest.java": java("base", side)})
+    dropping = {"src/AppTest.java": java("base2", "alpha")}
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", dropping)
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert "recognized test names were checked" not in section
+    assert (
+        "In src/AppTest.java no test names were recognized, "
+        "so neither the tests nor their assertions were compared: read this diff.\n```diff"
+    ) in section
+
+
+def test_a_dropped_test_in_an_unrecognized_form_is_not_called_kept(e2e_harness, repository):
+    base = 'it("base", () => {});\n'
+    each = 'test.each([1])("beta %i", () => {});\n'
+    alpha = 'it("alpha", () => {});\n'
+    repository.base({"a.test.js": base})
+    repository.branch("alpha", {"a.test.js": base + alpha})
+    # The second file keeps the branch in the result when the agent drops its test.
+    repository.branch("beta", {"a.test.js": base + each, "beta.txt": "beta\n"})
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", {"a.test.js": base + alpha})
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert "-test.each" in section
+    assert "kept by name" not in section
+    assert (
+        "In a.test.js only recognized test names were checked, "
+        "and their assertions are not compared: read this diff.\n```diff"
+    ) in section
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"), [("diff.external", "/bin/echo"), ("color.ui", "always")]
+)
+def test_the_users_diff_settings_do_not_hide_a_repaired_test_file(
+    e2e_harness, repository, setting, value
+):
+    base = "def test_base():\n    pass\n"
+    repository.base({"tests/test_app.py": base})
+    for side in ("alpha", "beta"):
+        repository.branch(side, {"tests/test_app.py": f"{base}def test_{side}():\n    pass\n"})
+    kept = f"{base}def test_alpha():\n    pass\ndef test_beta():\n    pass\n"
+    repository.git("config", setting, value)
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", {"tests/test_app.py": kept})
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert (
+        "In tests/test_app.py only recognized test names were checked, "
+        "and their assertions are not compared: read this diff.\n```diff\ndiff --git "
+    ) in section
 
 
 def test_a_path_outside_the_worktree_is_not_written(e2e_harness, repository):

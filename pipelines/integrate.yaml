@@ -32,7 +32,7 @@ pipeline:
       default: agent
     check_only:
       type: boolean
-      label: "Only report collisions and merge order"
+      label: "Only report text conflicts and merge order"
       source: external
       default: false
 
@@ -204,6 +204,8 @@ pipeline:
         offer: {type: boolean}
         blocked: {type: boolean}
         report: {type: string}
+        target: {type: string}
+        integration_branch: {type: string}
       input:
         state: "${nodes.survey.state}"
         outcomes: "${nodes.sync.output}"
@@ -228,8 +230,12 @@ pipeline:
           from: "${nodes.verify_final.report}"
           when: "nodes.verify_final.offer == true"
       non_interactive:
-        outputs:
-          decision: reject
+        ends_run:
+          status: completed
+          message: >-
+            Not applied: '${nodes.verify_final.target}' is unchanged, because this run could
+            not ask for approval. The integration result is left on the branch
+            '${nodes.verify_final.integration_branch}'.
 
     apply:
       uuid: 3f0b7f5e-0d5c-4a0e-9d55-7a3a2c4b100e

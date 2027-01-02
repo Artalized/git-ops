@@ -112,7 +112,7 @@ def _detect_trunk(source: GitSource, packaged_trunk: str) -> str:
     """
     try:
         names = non_empty_lines(
-            source.run("for-each-ref", "--format=%(refname:short)", "refs/heads")
+            source.run("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads")
         )
         remote_default = source.run(
             "for-each-ref", "--format=%(symref:lstrip=3)", _REMOTE_DEFAULT
@@ -181,7 +181,7 @@ def resolve_branch_topology(source: GitSource, configuration: dict[str, Any], br
     not, because no write node reads them.
     """
     branches = read_branches(source)
-    branch = next((entry for entry in branches if entry["id"] == branch_id), None)
+    branch = _named_branch(branches, branch_id)
     if branch is None:
         return None
     classify_types(branches, configuration)
@@ -189,10 +189,21 @@ def resolve_branch_topology(source: GitSource, configuration: dict[str, Any], br
     return branch
 
 
+def _named_branch(branches: list[dict[str, Any]], branch_id: str) -> dict[str, Any] | None:
+    """Return the record that *branch_id* names, or None when no branch does.
+
+    Git's short name of a branch that shares its name with a tag is
+    `heads/<name>`, and a caller that lists branches that way passes it on. A
+    branch that really has that name comes first.
+    """
+    by_id = {entry["id"]: entry for entry in branches}
+    return by_id.get(branch_id) or by_id.get(branch_id.removeprefix("heads/"))
+
+
 def read_branches(source: GitSource) -> list[dict[str, Any]]:
     """Return one mutable record per local branch."""
     lines = non_empty_lines(
-        source.run("for-each-ref", "--format=%(refname:short)", "refs/heads")
+        source.run("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads")
     )
     branches = []
     for name in lines:
@@ -326,14 +337,14 @@ def _nearest_ancestor(source: GitSource, branch: dict[str, Any], branches: list[
     for candidate in candidates:
         try:
             merge_base = source.run(
-                "merge-base", candidate["name"], branch["name"]
+                "merge-base", f"refs/heads/{candidate['name']}", f"refs/heads/{branch['name']}"
             ).strip()
         except GitError:
             continue
         if not merge_base:
             continue
         if fallback and source.succeeds(
-            "merge-base", "--is-ancestor", merge_base, fallback
+            "merge-base", "--is-ancestor", merge_base, f"refs/heads/{fallback}"
         ):
             continue
         if best_base is None or (

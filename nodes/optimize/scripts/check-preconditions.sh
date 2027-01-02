@@ -13,15 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: check-preconditions (arch-002 worktree-isolated redesign).
+# Pipeline node: check-preconditions.
 #
 # Validates the run parameters WITHOUT touching the caller's working tree. The
 # optimization runs in a dedicated scratch worktree (created by the next node),
 # so this script never checks out the source branch in the caller's tree, no
 # longer requires the caller's tree to be clean, and tolerates a repository
 # with no `origin` remote:
-#   - resolves source_branch to a ref (local branch preferred, origin fallback)
+#   - refuses a source_branch that is not a local branch, and says how to
+#     create it when it exists on origin
+#   - refuses when a branch of the user's already has the name of the scratch
+#     branch, `<source>-optimize` (worktree-isolated strategy only)
 #   - refuses when source_branch is checked out in another linked worktree
+#   - refuses when a merge, rebase, cherry-pick, revert or bisect is in
+#     progress on source_branch in the caller's tree
 #   - resolves the target ref (origin/<target> when present, else local <target>)
 #   - confirms the source ref has commits ahead of the resolved target ref
 #   - resolves and normalizes the rewrite strategy (worktree-isolated or
@@ -31,12 +36,12 @@
 # Stdin: JSON map {"source_branch": "<value-or-empty>",
 #                  "target_branch": "<value-or-empty>", "mode": "<default|2-pass>",
 #                  "strategy": "<lightweight|worktree-isolated|empty>"}
-#        — the pipeline's external `inputs:` (REQ-PIPELINE-035), supplied by the
-#        caller at trigger time. `source_branch` selects which branch to
-#        optimize; when omitted the caller's current branch is used as the
-#        source (resolved by ref, still without switching the tree). `strategy`
-#        is operator configuration resolved via `${config.strategy}`, not a
-#        trigger-time input.
+#        — the pipeline's external `inputs:`, supplied by the caller at trigger
+#        time. `source_branch` selects which branch to optimize; when omitted
+#        the caller's current branch is used as the source (resolved by ref,
+#        still without switching the tree). `strategy` is operator
+#        configuration resolved via `${config.strategy}`, not a trigger-time
+#        input.
 # Stdout: the resolved target ref name on its own line (next node's stdin).
 # Side effects: writes run state to the shared optimize.state file.
 
@@ -139,8 +144,25 @@ else
     fi
 fi
 
-if ! SOURCE_REF=$(resolve_source_ref "${SOURCE_BRANCH}"); then
-    echo "PRECONDITION FAILED: source branch '${SOURCE_BRANCH}' does not exist locally or on origin." >&2
+# optimize rewrites a local branch. A branch that exists only on origin has
+# nothing to move at the end, so the run stops here and not after the rewrite.
+if ! git show-ref --verify --quiet "refs/heads/${SOURCE_BRANCH}"; then
+    if git show-ref --verify --quiet "refs/remotes/origin/${SOURCE_BRANCH}"; then
+        echo "PRECONDITION FAILED: source branch '${SOURCE_BRANCH}' exists on origin but not locally, and optimize rewrites a local branch." >&2
+        echo "Create it with 'git branch ${SOURCE_BRANCH} origin/${SOURCE_BRANCH}', then run optimize again. Nothing was changed." >&2
+    else
+        echo "PRECONDITION FAILED: source branch '${SOURCE_BRANCH}' does not exist locally or on origin." >&2
+    fi
+    exit 1
+fi
+SOURCE_REF="${SOURCE_BRANCH}"
+
+# The worktree-isolated strategy builds the rewrite on a scratch branch named
+# `<source>-optimize`. A branch with that name that optimize did not create is
+# the user's: the run stops here and leaves it alone.
+TEMP_BRANCH="${SOURCE_BRANCH}-optimize"
+if [[ "${STRATEGY}" == "worktree-isolated" ]] && scratch_name_is_taken "${TEMP_BRANCH}" "$(scratch_worktree_path "${TEMP_BRANCH}")"; then
+    report_scratch_name_taken "PRECONDITION FAILED" "${TEMP_BRANCH}"
     exit 1
 fi
 
@@ -152,10 +174,11 @@ SOURCE_TIP=$(git rev-parse "${SOURCE_REF}^{commit}")
 
 # The rewrite happens on a fresh `<source>-optimize` branch in a scratch
 # worktree, so the source branch being checked out in the CALLER's own tree is
-# fine (apply will fast-forward it in place — that is the expected UX when you
-# optimize the branch you are standing on). But a source branch checked out in
-# a DIFFERENT linked worktree is refused: apply cannot move a ref that another
-# worktree owns, and silently hijacking it is exactly the arch-002 hazard.
+# fine: apply moves the branch to the rewritten commits and leaves the files
+# and the index as they are, uncommitted changes included. But a source branch
+# checked out in a DIFFERENT linked worktree is refused: apply cannot move a
+# ref that another worktree owns, and moving it anyway would change a branch
+# under its user.
 CALLER_WT=$(caller_worktree_path)
 HOLDING_WT=$(worktree_holding_branch "${SOURCE_BRANCH}")
 if [[ -n "${HOLDING_WT}" && "${HOLDING_WT}" != "${CALLER_WT}" ]]; then
@@ -165,12 +188,14 @@ if [[ -n "${HOLDING_WT}" && "${HOLDING_WT}" != "${CALLER_WT}" ]]; then
     exit 1
 fi
 
-# Record whether the source branch is the caller's current checkout so apply
-# knows to fast-forward the caller's tree rather than move a detached ref.
-if [[ "${HOLDING_WT}" == "${CALLER_WT}" ]]; then
-    SOURCE_IN_CALLER_TREE=1
-else
-    SOURCE_IN_CALLER_TREE=0
+# A merge, rebase, cherry-pick, revert or bisect that is open on the source
+# branch in the caller's tree would be left pointing at history the rewrite
+# replaces, so the run stops here, before it creates or moves anything.
+OPERATION=$(operation_in_progress_on_branch "${CALLER_WT}" "${SOURCE_BRANCH}")
+if [[ -n "${OPERATION}" ]]; then
+    echo "PRECONDITION FAILED: a ${OPERATION} is in progress on '${SOURCE_BRANCH}' in '${CALLER_WT}'." >&2
+    echo "Finish or abort it, then run optimize again. Your branch and your files are unchanged." >&2
+    exit 1
 fi
 
 # Resolve the target ref, falling back to a local branch when no origin exists.
@@ -209,7 +234,6 @@ STATE_FILE=$(optimize_state_file)
     printf 'BASE_COMMIT=%s\n' "${BASE_COMMIT}"
     printf 'MODE=%s\n' "${MODE}"
     printf 'CALLER_WT=%q\n' "${CALLER_WT}"
-    printf 'SOURCE_IN_CALLER_TREE=%s\n' "${SOURCE_IN_CALLER_TREE}"
     printf 'PRE_COMMITS_AHEAD=%s\n' "${COMMITS_AHEAD}"
     printf 'STRATEGY=%s\n' "${STRATEGY}"
     printf 'SOURCE_TIP=%s\n' "${SOURCE_TIP}"

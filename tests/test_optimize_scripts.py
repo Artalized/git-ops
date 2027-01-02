@@ -14,20 +14,18 @@
 """
 Focused per-script tests for the optimize node scripts.
 
-The full optimize pipeline is exercised end-to-end through the real engine
-by ``pipeline/tests/e2e/test_optimize_e2e_engine.py`` (the REQ-PIPELINE-052
-engine-runtime harness). These tests cover the worktree-isolated redesign
-(arch-002), the REQ-PACK-015 lightweight plumbing-based rewrite strategy, and
-per-script failure modes a happy-path engine run does not reach, each by
-invoking the scripts directly with crafted inputs:
+The full optimize pipeline is exercised end-to-end through the real engine by
+``tests/test_optimize_e2e_engine.py``. These tests cover the worktree-isolated
+strategy, the lightweight plumbing-based rewrite strategy, and per-script
+failure modes a happy-path engine run does not reach, each by invoking the
+scripts directly with crafted inputs:
 
 - The rewrite runs in a dedicated scratch worktree and never touches the
-  caller's working tree or HEAD (arch-002 problems 1 & 2).
-- The pipeline works against a repository with NO ``origin`` remote
-  (arch-002 problem 3).
+  caller's working tree or HEAD.
+- The pipeline works against a repository with NO ``origin`` remote.
 - A source branch checked out in another worktree is refused cleanly.
 - verify-tree-integrity preserves the scratch worktree on tree mismatch.
-- The lightweight strategy (REQ-PACK-015) rebuilds the same commits through
+- The lightweight strategy rebuilds the same commits through
   git plumbing against a temporary index, materializing no working copy, and
   produces a tree-identical history to the worktree-isolated strategy —
   including for an executable file, a symlink, and a file deletion.
@@ -36,6 +34,7 @@ invoking the scripts directly with crafted inputs:
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -130,7 +129,7 @@ def _build_feature_branch(local: Path):
     return feature
 
 
-# A dedicated plan/fixture pair for TC-002's tree-hash-equality coverage. The
+# A dedicated plan/fixture pair for the tree-hash-equality coverage. The
 # plumbing path has to carry an executable bit, a symlink, and a deletion
 # across explicitly (`--cacheinfo <mode>`, `--force-remove`); the
 # worktree-isolated path gets all three for free from `git add`/the working
@@ -252,7 +251,7 @@ def git_repo(tmp_path):
 
 @pytest.fixture()
 def git_repo_no_origin(tmp_path):
-    """Local-only repo with NO remote at all (arch-002 problem 3).
+    """Local-only repo with NO remote at all.
 
     Mirrors the demo sandbox: a ``master`` mainline branch plus a 4-commit
     ``feature-e2e`` branch, no ``origin``. Returns (local_dir, feature, env).
@@ -299,24 +298,25 @@ def _run_rewrite_with_plan(local, env, source_branch, plan, strategy="", target_
 
 
 def _run_full_rewrite(local, env, source_branch, target_branch="", strategy=""):
-    """Drive the fixed two-group `_PLAN` through `_run_rewrite_with_plan`. Every
-    pre-existing call site omits `strategy`, which keeps the four pre-existing
-    worktree-isolated tests running through the same code path they ran
-    through before REQ-PACK-015 (an empty strategy is the "setting absent"
-    case check-preconditions.sh silently defaults to worktree-isolated)."""
+    """Drive the fixed two-group `_PLAN` through `_run_rewrite_with_plan`.
+    Every pre-existing call site omits `strategy`, which keeps the four
+    pre-existing worktree-isolated tests running through the same code path
+    they ran through before the lightweight strategy existed (an empty strategy
+    is the "setting absent" case check-preconditions.sh silently defaults to
+    worktree-isolated)."""
     return _run_rewrite_with_plan(
         local, env, source_branch, _PLAN, strategy=strategy, target_branch=target_branch
     )
 
 
 class TestGitOptimizeWorktreeIsolation:
-    """arch-002: the rewrite runs in a scratch worktree and never mutates the
+    """The rewrite runs in a scratch worktree and never mutates the
     caller's tree; a missing ``origin`` is tolerated."""
 
     def test_full_rewrite_leaves_caller_tree_untouched(self, git_repo):
         """Happy path: caller stands on an UNRELATED branch; the source branch
         is optimized in a scratch worktree and the caller's tree/HEAD never
-        change (arch-002 problems 1 & 2)."""
+        change."""
         local, feature, env = git_repo
 
         # Caller stands on master — a different branch than the one optimized.
@@ -349,7 +349,7 @@ class TestGitOptimizeWorktreeIsolation:
         assert not _state_path(local).exists()
 
     def test_summarize_emits_human_readable_result(self, git_repo):
-        """arch-003: the terminal summarize node reports source/target/mode, the
+        """The terminal summarize node reports source/target/mode, the
         history count before -> after, tree-integrity confirmation, the new commit
         list, and the next-step force-push — and consumes the run state file."""
         local, feature, env = git_repo
@@ -371,7 +371,7 @@ class TestGitOptimizeWorktreeIsolation:
 
     def test_full_rewrite_works_without_origin(self, git_repo_no_origin):
         """The full rewrite completes against a repo with NO remote, falling
-        back to the local target branch (arch-002 problem 3)."""
+        back to the local target branch."""
         local, feature, env = git_repo_no_origin
         assert _git(["remote"], cwd=local).stdout.strip() == ""
 
@@ -389,7 +389,7 @@ class TestGitOptimizeWorktreeIsolation:
 
     def test_full_rewrite_when_caller_stands_on_source(self, git_repo):
         """Optimizing the branch the caller is currently standing on is allowed:
-        the rewrite still runs in a scratch worktree and apply fast-forwards the
+        the rewrite still runs in a scratch worktree and apply moves the
         caller's branch to the (content-identical) optimized history without
         changing any working-tree file."""
         local, feature, env = git_repo
@@ -414,7 +414,7 @@ class TestGitOptimizeWorktreeIsolation:
 
     def test_source_branch_checked_out_elsewhere_is_refused(self, git_repo):
         """check-preconditions refuses when the source branch is checked out in
-        another worktree (arch-002 problem 1)."""
+        another worktree."""
         local, feature, env = git_repo
         _git(["checkout", "master"], cwd=local)
 
@@ -435,9 +435,8 @@ class TestGitOptimizeWorktreeIsolation:
         assert "checked out in another worktree" in result.stderr
 
     def test_preconditions_does_not_switch_caller_branch(self, git_repo):
-        """check-preconditions resolves the source branch by ref and leaves the
-        caller standing where they were (arch-002 problem 2 — supersedes the
-        former arch-001 'switches to source branch' behaviour)."""
+        """check-preconditions resolves the source branch by ref and leaves
+        the caller standing where they were."""
         local, feature, env = git_repo
         _git(["checkout", "master"], cwd=local)
 
@@ -530,10 +529,10 @@ class TestGitOptimizeFailureModes:
         assert "does not exist" in result.stderr
 
     def test_create_side_branch_reclaims_stale_leftover(self, git_repo):
-        """bug-010 (supersedes the old collision-fails behaviour): a leftover
-        scratch worktree + `<source>-optimize` branch from a prior failed run is
-        reclaimed (discarded) so create-side-branch proceeds instead of bricking
-        every subsequent run with 'already exists'."""
+        """A leftover scratch worktree + `<source>-optimize` branch from a
+        prior failed run is reclaimed (discarded) so create-side-branch
+        proceeds instead of bricking every subsequent run with 'already
+        exists'."""
         local, feature, env = git_repo
 
         payload = json.dumps(
@@ -556,8 +555,8 @@ class TestGitOptimizeFailureModes:
             check=False,
         )
         assert result.returncode == 0, (
-            f"create-side-branch must reclaim a stale leftover and proceed "
-            f"(bug-010); stderr: {result.stderr!r}"
+            f"create-side-branch must reclaim a stale leftover and proceed; "
+            f"stderr: {result.stderr!r}"
         )
         assert "Reclaiming leftover scratch artifacts" in result.stderr
         # The fresh scratch worktree is present and on the temp branch.
@@ -565,7 +564,7 @@ class TestGitOptimizeFailureModes:
         assert f"{feature}-optimize" in worktrees
 
     def test_full_rewrite_succeeds_after_a_prior_leftover(self, git_repo):
-        """bug-010 end-to-end: a leftover from a prior aborted run does not block
+        """End-to-end: a leftover from a prior aborted run does not block
         a fresh full rewrite — the run reclaims and completes."""
         local, feature, env = git_repo
 
@@ -595,7 +594,7 @@ class TestGitOptimizeFailureModes:
 
 
 class TestGitOptimizeLightweightStrategy:
-    """REQ-PACK-015: the lightweight strategy rebuilds the same commits through
+    """The lightweight strategy rebuilds the same commits through
     git plumbing against a temporary index (no `git worktree add`, no checkout
     of the caller's tree) and moves the source branch ref to the rebuilt tip.
     Strategy selection itself (default/absent/unrecognised) is also covered
@@ -603,10 +602,9 @@ class TestGitOptimizeLightweightStrategy:
     ran."""
 
     def test_lightweight_rewrite_leaves_caller_tree_untouched(self, git_repo):
-        """TC-001/AC-001: mirrors
-        test_full_rewrite_leaves_caller_tree_untouched on the lightweight
-        path. The source branch moves, the rewritten history is the two
-        expected conventional commits, and the caller's working tree, index
+        """Mirrors test_full_rewrite_leaves_caller_tree_untouched on the
+        lightweight path. The source branch moves, the rewritten history is the
+        two expected conventional commits, and the caller's working tree, index
         and current branch are unchanged."""
         local, feature, env = git_repo
 
@@ -631,11 +629,11 @@ class TestGitOptimizeLightweightStrategy:
         ]
 
     def test_both_strategies_produce_an_identical_tree(self, tmp_path):
-        """TC-002/AC-002: lightweight and worktree-isolated produce a
-        byte-identical final tree for the same input, including an executable
-        file, a symlink, and a file deleted relative to target — this is the
-        check that catches a lost executable bit, a dereferenced symlink or an
-        unapplied deletion in the plumbing path."""
+        """Lightweight and worktree-isolated produce a byte-identical final
+        tree for the same input, including an executable file, a symlink, and a
+        file deleted relative to target — this is the check that catches a lost
+        executable bit, a dereferenced symlink or an unapplied deletion in the
+        plumbing path."""
         worktree_local, worktree_feature, worktree_env = _build_special_repo(
             tmp_path / "worktree-repo"
         )
@@ -667,7 +665,7 @@ class TestGitOptimizeLightweightStrategy:
         assert worktree_tree == lightweight_tree
 
     def test_absent_strategy_defaults_to_worktree_isolated(self, git_repo):
-        """TC-002/AC-002: an absent `strategy` setting silently falls back to
+        """An absent `strategy` setting silently falls back to
         worktree-isolated — no warning, since an unconfigured workspace is
         normal, not an error — and a run driven with it actually creates the
         scratch worktree."""
@@ -693,12 +691,12 @@ class TestGitOptimizeLightweightStrategy:
         assert Path(worktree_dir).exists()
 
     def test_unrecognised_strategy_warns_and_falls_back(self, git_repo):
-        """TC-002/AC-002: an unrecognised strategy value warns on stderr,
-        naming the rejected value, and falls back to worktree-isolated rather
-        than aborting — contrast with an invalid `mode`, which still hard-fails.
-        The asymmetry is deliberate (strategy is a performance-equivalent
-        execution path with a safe fallback; mode is a rewrite semantic the
-        caller explicitly asked for) and is pinned here, not left to drift."""
+        """An unrecognised strategy value warns on stderr, naming the rejected
+        value, and falls back to worktree-isolated rather than aborting —
+        contrast with an invalid `mode`, which still hard-fails. The asymmetry
+        is deliberate (strategy is a performance-equivalent execution path with
+        a safe fallback; mode is a rewrite semantic the caller explicitly asked
+        for) and is pinned here, not left to drift."""
         local, feature, env = git_repo
 
         payload = json.dumps(
@@ -723,9 +721,9 @@ class TestGitOptimizeLightweightStrategy:
         assert invalid_mode_result.returncode != 0
 
     def test_lightweight_tree_integrity_check_catches_mismatch(self, git_repo):
-        """TC-003/AC-003: mirrors test_tree_integrity_check_catches_mismatch on
-        the lightweight path. There is no scratch worktree to tamper with, so
-        the mismatch is forced by corrupting the captured PRE_TREE directly;
+        """Mirrors test_tree_integrity_check_catches_mismatch on the
+        lightweight path. There is no scratch worktree to tamper with, so the
+        mismatch is forced by corrupting the captured PRE_TREE directly;
         verify-tree-integrity still exits non-zero, reports both hashes, and
         the source branch is left at its original sha (apply never runs)."""
         local, feature, env = git_repo
@@ -773,7 +771,7 @@ class TestGitOptimizeLightweightStrategy:
         assert source_tip_after == source_tip_before, "apply-to-working must never run past the gate"
 
     def test_lightweight_source_branch_checked_out_elsewhere_is_refused(self, git_repo):
-        """TC-003/AC-003: mirrors test_source_branch_checked_out_elsewhere_is_refused
+        """Mirrors test_source_branch_checked_out_elsewhere_is_refused
         with strategy='lightweight' — the checked-out-elsewhere guard lives in
         check-preconditions.sh and is strategy-independent, so a second linked
         worktree holding the source branch is refused identically."""
@@ -801,7 +799,7 @@ class TestGitOptimizeLightweightStrategy:
         assert "checked out in another worktree" in result.stderr
 
     def test_lightweight_materializes_no_working_copy(self, git_repo):
-        """TC-004/AC-004: no `git worktree list` entry, no new entry under the
+        """No `git worktree list` entry, no new entry under the
         common git dir's `optimize-worktrees/`, no `<source>-optimize` branch
         at any point during the run (checked right after create-side-branch,
         not only at the end — a create-then-delete would pass an
@@ -849,9 +847,8 @@ class TestGitOptimizeLightweightStrategy:
         assert not (common_dir / "optimize-index.tmp").exists()
 
     def test_lightweight_moves_source_branch_ref_to_rebuilt_tip(self, git_repo):
-        """TC-005/AC-001/AC-005: the source branch's sha after the run equals
-        the REBUILT_HEAD recorded in the state file just before
-        apply-to-working ran."""
+        """The source branch's sha after the run equals the REBUILT_HEAD
+        recorded in the state file just before apply-to-working ran."""
         local, feature, env = git_repo
         _git(["checkout", "master"], cwd=local)
 
@@ -878,7 +875,7 @@ class TestGitOptimizeLightweightStrategy:
         assert source_tip_after == rebuilt_head_before_apply
 
     def test_lightweight_rewrite_works_without_origin(self, git_repo_no_origin):
-        """TC-005/AC-005: mirrors test_full_rewrite_works_without_origin — the
+        """Mirrors test_full_rewrite_works_without_origin — the
         lightweight rewrite completes against a repo with NO remote, falling
         back to the local target branch."""
         local, feature, env = git_repo_no_origin
@@ -899,8 +896,8 @@ class TestGitOptimizeLightweightStrategy:
         assert len(log) == 2
 
     def test_lightweight_rewrite_when_caller_stands_on_source(self, git_repo):
-        """TC-005/AC-005: mirrors test_full_rewrite_when_caller_stands_on_source
-        — the SOURCE_IN_CALLER_TREE=1 apply path works on the lightweight
+        """Mirrors test_full_rewrite_when_caller_stands_on_source
+        — the apply path for a checked-out source branch works on the lightweight
         strategy too, leaving working-tree content unchanged."""
         local, feature, env = git_repo
         assert _git(["branch", "--show-current"], cwd=local).stdout.strip() == feature
@@ -990,10 +987,9 @@ class TestOptimizePlanHandover:
 
 
 class TestDemoSandboxSeeder:
-    """bug-005: the demo sandbox must carry optimizable history so the
-    optimize pipeline can run end-to-end (Demo Is the Living Reference).
-    The committed seeder builds feature/payments several messy commits ahead of
-    develop in a local-only (no-origin) repo."""
+    """The demo sandbox must carry optimizable history so the optimize pipeline
+    can run end-to-end. The committed seeder builds feature/payments several
+    messy commits ahead of develop in a local-only (no-origin) repo."""
 
     # Plan the agent_analyze_plan node would emit for the seeded messy history:
     # the six fixup-style commits squash into two clean Conventional Commits.
@@ -1138,3 +1134,426 @@ class TestRouteApprovalScript:
             input_text="",
         )
         assert result.stdout.strip().splitlines()[-1] == "auto"
+
+
+def _run_until_apply(local, env, source_branch, strategy):
+    """Drive check → create → capture → reset → execute → validate → verify and
+    stop before apply-to-working.sh, where a run waits for its approval."""
+    payload = json.dumps(
+        {
+            "source_branch": source_branch,
+            "target_branch": "",
+            "mode": "default",
+            "strategy": strategy,
+        }
+    )
+    _run(["bash", _script("check-preconditions.sh")], cwd=local, input_text=payload, env=env)
+    _run(["bash", _script("create-side-branch.sh")], cwd=local, input_text="", env=env)
+    _run(["bash", _script("capture-pre-tree.sh")], cwd=local, input_text="", env=env)
+    _run(["bash", _script("reset-to-target.sh")], cwd=local, input_text=_PLAN, env=env)
+    executed = _run(["bash", _script("execute-plan.sh")], cwd=local, input_text=_PLAN, env=env)
+    _run(["bash", _script("validate-commits.sh")], cwd=local, input_text=executed.stdout, env=env)
+    _run(["bash", _script("verify-tree-integrity.sh")], cwd=local, input_text="{}", env=env)
+
+
+def _apply(local, env):
+    return _run(
+        ["bash", _script("apply-to-working.sh")], cwd=local, input_text="{}", env=env, check=False
+    )
+
+
+def _check(local, env, source_branch):
+    return _run(
+        ["bash", _script("check-preconditions.sh")],
+        cwd=local,
+        input_text=json.dumps({"source_branch": source_branch, "mode": "default"}),
+        env=env,
+        check=False,
+    )
+
+
+def _make_uncommitted_changes(local: Path) -> None:
+    """Leave one change of every kind in the working tree and the index, plus a stash."""
+    (local / "readme.txt").write_text("put aside\n")
+    _git(["stash"], cwd=local)
+    (local / ".git" / "info" / "exclude").write_text("*.log\n")
+    (local / "ui.py").write_text("def login_form(): return 'not staged'\n")
+    (local / "db.py").write_text("def create_schema(): return 'staged'\n")
+    (local / "staged_new.py").write_text("def added(): pass\n")
+    _git(["add", "db.py", "staged_new.py"], cwd=local)
+    _git(["rm", "--quiet", "auth_helper.py"], cwd=local)
+    (local / "untracked.txt").write_text("not tracked\n")
+    (local / "ignored.log").write_text("ignored\n")
+
+
+def _uncommitted_state(local: Path) -> dict:
+    """Everything of the caller's that a run must leave as it found it."""
+    return {
+        "status": _git(["status", "--porcelain", "--ignored"], cwd=local).stdout,
+        "staged": _git(["diff", "--cached"], cwd=local).stdout,
+        "not staged": _git(["diff"], cwd=local).stdout,
+        "untracked": (local / "untracked.txt").read_text(),
+        "ignored": (local / "ignored.log").read_text(),
+        "stash": _git(["stash", "list", "--format=%H"], cwd=local).stdout,
+    }
+
+
+def _rewritten_subjects(local: Path, feature: str) -> list[str]:
+    return _git(["log", "--format=%s", f"master..{feature}"], cwd=local).stdout.splitlines()
+
+
+_REWRITTEN = [
+    "feat(db): add database schema with migrations",
+    "feat(auth): add login form with validation",
+]
+
+
+def _start_operation(local: Path, feature: str, operation: str) -> None:
+    """Leave *operation* open on *feature*: every one of them stops on a conflict in ui.py."""
+    _git(["checkout", "-b", "other", "master"], cwd=local)
+    (local / "ui.py").write_text("def login_form(): return 'other'\n")
+    _git(["add", "ui.py"], cwd=local)
+    _git(["commit", "-m", "other login form"], cwd=local)
+    _git(["checkout", feature], cwd=local)
+    commands = {
+        "merge": ["merge", "other"],
+        "cherry-pick": ["cherry-pick", "other"],
+        "revert": ["revert", "--no-edit", f"{feature}~4"],
+        "rebase": ["rebase", "other"],
+    }
+    if operation == "bisect":
+        _git(["bisect", "start", feature, "master"], cwd=local)
+        return
+    if operation == "revert":
+        (local / "ui.py").write_text("def login_form(): return 'changed later'\n")
+        _git(["commit", "-am", "change the login form"], cwd=local)
+    stopped = _git(commands[operation], cwd=local, check=False)
+    assert stopped.returncode != 0, f"the {operation} was expected to stop on a conflict"
+
+
+class TestOptimizeKeepsUncommittedWork:
+    """A run moves the branch and nothing else: what the caller has not committed stays."""
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_uncommitted_changes_survive_optimizing_the_checked_out_branch(
+        self, git_repo, strategy
+    ):
+        local, feature, env = git_repo
+        _make_uncommitted_changes(local)
+        before = _uncommitted_state(local)
+
+        _run_full_rewrite(local, env, source_branch=feature, strategy=strategy)
+
+        assert _uncommitted_state(local) == before
+        assert _git(["branch", "--show-current"], cwd=local).stdout.strip() == feature
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_changes_made_while_the_run_waits_survive(self, git_repo, strategy):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        _make_uncommitted_changes(local)
+        before = _uncommitted_state(local)
+
+        applied = _apply(local, env)
+
+        assert applied.returncode == 0, applied.stderr
+        assert _uncommitted_state(local) == before
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+
+    @pytest.mark.parametrize("operation", ["merge", "cherry-pick", "revert", "rebase", "bisect"])
+    def test_an_operation_in_progress_stops_the_run_before_anything_changes(
+        self, git_repo, operation
+    ):
+        local, feature, env = git_repo
+        _start_operation(local, feature, operation)
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+        status = _git(["status"], cwd=local).stdout
+
+        result = _run(
+            ["bash", _script("check-preconditions.sh")],
+            cwd=local,
+            input_text=json.dumps({"source_branch": feature, "mode": "default"}),
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert f"a {operation} is in progress on '{feature}'" in result.stderr
+        assert "Finish or abort it, then run optimize again." in result.stderr
+        assert "Your branch and your files are unchanged." in result.stderr
+        assert not _state_path(local).exists()
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip
+        assert _git(["status"], cwd=local).stdout == status
+
+    def test_an_operation_on_another_branch_does_not_stop_the_run(self, git_repo):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "merge")
+        _git(["merge", "--abort"], cwd=local)
+        _git(["checkout", "other"], cwd=local)
+        assert _git(["merge", feature], cwd=local, check=False).returncode != 0
+
+        _run_until_apply(local, env, feature, "lightweight")
+        applied = _apply(local, env)
+
+        assert applied.returncode == 0, applied.stderr
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+        assert (local / ".git" / "MERGE_HEAD").exists()
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_an_operation_started_during_the_run_stops_the_apply(self, git_repo, strategy):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        _start_operation(local, feature, "merge")
+        (local / "ui.py").write_text("def login_form(): return 'resolved by hand'\n")
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode != 0
+        assert f"a merge is in progress on '{feature}'" in applied.stderr
+        assert "Your branch and your files are unchanged." in applied.stderr
+        assert (local / ".git" / "MERGE_HEAD").exists()
+        assert (local / "ui.py").read_text() == "def login_form(): return 'resolved by hand'\n"
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_a_commit_made_during_the_run_stops_the_apply(self, git_repo, strategy):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        (local / "late.py").write_text("def late(): pass\n")
+        _git(["add", "late.py"], cwd=local)
+        _git(["commit", "-m", "late work"], cwd=local)
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode != 0
+        assert f"'{feature}' moved while optimize ran" in applied.stderr
+        assert "Run optimize again." in applied.stderr
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip
+        assert (local / "late.py").exists()
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_switching_branches_during_the_run_leaves_the_other_branch_alone(
+        self, git_repo, strategy
+    ):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, strategy)
+        _git(["checkout", "master"], cwd=local)
+        (local / "readme.txt").write_text("changed on master, not committed\n")
+        master = _git(["rev-parse", "master"], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode == 0, applied.stderr
+        assert _git(["rev-parse", "master"], cwd=local).stdout == master
+        assert _git(["branch", "--show-current"], cwd=local).stdout.strip() == "master"
+        assert (local / "readme.txt").read_text() == "changed on master, not committed\n"
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+
+    @pytest.mark.parametrize("switched", [False, True])
+    def test_the_summary_says_that_only_the_branch_moved(self, git_repo, switched):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, "lightweight")
+        if switched:
+            _git(["checkout", "master"], cwd=local)
+        assert _apply(local, env).returncode == 0
+
+        summary = _run(["bash", _script("summarize.sh")], cwd=local, input_text="{}", env=env)
+
+        assert "Working tree  : untouched; only the branch moved" in summary.stdout
+
+    def test_a_commit_made_just_before_the_ref_move_is_not_dropped(self, git_repo, tmp_path):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, "lightweight")
+        _git(["checkout", "master"], cwd=local)
+        late = _git(
+            ["commit-tree", f"{feature}^{{tree}}", "-p", feature, "-m", "late work"], cwd=local
+        ).stdout.strip()
+        # A `git` that moves the source branch when apply lists the worktrees,
+        # which is after its first look at the branch tip.
+        real_git = shutil.which("git")
+        shim = tmp_path / "shim" / "git"
+        shim.parent.mkdir()
+        shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1 $2" = "worktree list" ]; then\n'
+            f'    "{real_git}" update-ref "refs/heads/{feature}" {late}\n'
+            "fi\n"
+            f'exec "{real_git}" "$@"\n'
+        )
+        shim.chmod(0o755)
+
+        applied = _apply(local, {**env, "PATH": f"{shim.parent}{os.pathsep}{env['PATH']}"})
+
+        assert applied.returncode != 0
+        assert f"'{feature}' moved while optimize ran" in applied.stderr
+        assert _git(["rev-parse", feature], cwd=local).stdout.strip() == late
+
+    def test_a_bisect_is_reported_although_a_cherry_pick_stopped_on_top_of_it(self, git_repo):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "bisect")
+        assert _git(["cherry-pick", "other"], cwd=local, check=False).returncode != 0
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert f"a bisect is in progress on '{feature}'" in result.stderr
+
+    def test_a_patch_series_in_progress_stops_the_run(self, git_repo, tmp_path):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "merge")
+        _git(["merge", "--abort"], cwd=local)
+        patches = tmp_path / "patches"
+        _git(["format-patch", "-1", "other", "-o", str(patches)], cwd=local)
+        patch = next(patches.iterdir())
+        assert _git(["am", str(patch)], cwd=local, check=False).returncode != 0
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert f"a patch series (git am) is in progress on '{feature}'" in result.stderr
+
+    def test_an_unfinished_series_of_cherry_picks_stops_the_run(self, git_repo):
+        local, feature, env = git_repo
+        _start_operation(local, feature, "merge")
+        _git(["merge", "--abort"], cwd=local)
+        _git(["checkout", "other"], cwd=local)
+        (local / "notes.txt").write_text("second\n")
+        _git(["add", "notes.txt"], cwd=local)
+        _git(["commit", "-m", "second commit to pick"], cwd=local)
+        _git(["checkout", feature], cwd=local)
+        assert _git(["cherry-pick", "other~1", "other"], cwd=local, check=False).returncode != 0
+        # Committing the resolution by hand leaves only the sequencer behind.
+        (local / "ui.py").write_text("def login_form(): return 'resolved'\n")
+        _git(["commit", "-am", "resolved"], cwd=local)
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert f"a cherry-pick or revert is in progress on '{feature}'" in result.stderr
+
+    def test_the_apply_refuses_a_commit_with_other_files(self, git_repo):
+        local, feature, env = git_repo
+        _run_until_apply(local, env, feature, "lightweight")
+        other_files = _git(
+            ["commit-tree", "master^{tree}", "-p", "master", "-m", "other files"], cwd=local
+        ).stdout.strip()
+        with _state_path(local).open("a") as state:
+            state.write(f"REBUILT_HEAD={other_files}\n")
+        tip = _git(["rev-parse", feature], cwd=local).stdout
+
+        applied = _apply(local, env)
+
+        assert applied.returncode != 0
+        assert "does not hold the same files" in applied.stderr
+        assert _git(["rev-parse", feature], cwd=local).stdout == tip
+
+
+def _make_own_branch_with_the_scratch_name(local: Path, feature: str) -> str:
+    """Create `<feature>-optimize` as a branch of the user's, with a commit of its own.
+
+    Returns the commit it points at. The caller stays on *feature*.
+    """
+    _git(["checkout", "-b", f"{feature}-optimize", "master"], cwd=local)
+    (local / "mine.py").write_text("def mine(): pass\n")
+    _git(["add", "mine.py"], cwd=local)
+    _git(["commit", "-m", "feat: work of my own"], cwd=local)
+    _git(["checkout", feature], cwd=local)
+    return _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip()
+
+
+class TestOptimizeLeavesOtherBranchesAlone:
+    """optimize deletes only the scratch branch it made, and rewrites only a local branch."""
+
+    def test_a_branch_of_the_user_with_the_scratch_name_stops_the_run(self, git_repo):
+        local, feature, env = git_repo
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        result = _check(local, env, feature)
+
+        assert result.returncode != 0
+        assert (
+            f"PRECONDITION FAILED: a branch named '{feature}-optimize' exists and is not checked "
+            "out in optimize's scratch worktree, so it is left as it is." in result.stderr
+        )
+        assert f"git branch -m {feature}-optimize <new-name>" in result.stderr
+        assert f"delete it with 'git branch -D {feature}-optimize'" in result.stderr
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+        assert not (local / ".git" / "optimize-worktrees").exists()
+
+    def test_create_side_branch_keeps_a_branch_that_appeared_after_the_first_step(self, git_repo):
+        local, feature, env = git_repo
+        assert _check(local, env, feature).returncode == 0
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        result = _run(
+            ["bash", _script("create-side-branch.sh")],
+            cwd=local,
+            input_text="",
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert f"ERROR: a branch named '{feature}-optimize' exists" in result.stderr
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+
+    def test_cleanup_keeps_a_branch_that_is_not_in_the_scratch_worktree(self, git_repo):
+        local, feature, env = git_repo
+        assert _check(local, env, feature).returncode == 0
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        result = _run(
+            ["bash", _script("cleanup-side-branch.sh")],
+            cwd=local,
+            input_text="{}",
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert (
+            f"branch '{feature}-optimize' is not checked out in optimize's scratch worktree"
+            in result.stderr
+        )
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+
+    def test_the_lightweight_strategy_does_not_need_the_scratch_name(self, git_repo):
+        local, feature, env = git_repo
+        own_commit = _make_own_branch_with_the_scratch_name(local, feature)
+
+        _run_full_rewrite(local, env, source_branch=feature, strategy="lightweight")
+
+        assert _rewritten_subjects(local, feature) == _REWRITTEN
+        assert _git(["rev-parse", f"{feature}-optimize"], cwd=local).stdout.strip() == own_commit
+
+    @pytest.mark.parametrize("strategy", ["worktree-isolated", "lightweight"])
+    def test_a_source_branch_that_is_only_on_origin_stops_the_run_in_the_first_step(
+        self, git_repo, strategy
+    ):
+        local, feature, env = git_repo
+        _git(["checkout", "master"], cwd=local)
+        _git(["branch", "-D", feature], cwd=local)
+        _state_path(local).unlink(missing_ok=True)
+
+        result = _run(
+            ["bash", _script("check-preconditions.sh")],
+            cwd=local,
+            input_text=json.dumps(
+                {"source_branch": feature, "mode": "default", "strategy": strategy}
+            ),
+            env=env,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert (
+            f"PRECONDITION FAILED: source branch '{feature}' exists on origin but not locally"
+            in result.stderr
+        )
+        assert f"git branch {feature} origin/{feature}" in result.stderr
+        assert not _state_path(local).exists()
+        assert not (local / ".git" / "optimize-worktrees").exists()
+        assert _git(["branch", "--list", f"{feature}*"], cwd=local).stdout.strip() == ""

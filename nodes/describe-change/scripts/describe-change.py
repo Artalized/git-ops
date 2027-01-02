@@ -85,13 +85,15 @@ def _diff(base: str, tip: str) -> tuple[str, list[str]]:
 def _describe(plan: dict[str, object]) -> str:
     """Return the text that the review judges."""
     source, target = str(plan["source"]), str(plan["target"])
-    base = pipeline_ops.git("merge-base", target, source).strip()
-    files = _changed_files(base, source)
-    overlap = sorted(set(files) & set(_changed_files(base, target)))
+    source_tip = pipeline_ops.branch_reference(source)
+    target_tip = pipeline_ops.branch_reference(target)
+    base = pipeline_ops.git("merge-base", target_tip, source_tip).strip()
+    files = _changed_files(base, source_tip)
+    overlap = sorted(set(files) & set(_changed_files(base, target_tip)))
     commits = pipeline_ops.git(
-        "log", "--no-color", "--format=%h %s (%an)", f"{target}..{source}"
+        "log", "--no-color", "--format=%h %s (%an)", f"{target_tip}..{source_tip}"
     ).splitlines()
-    diff, omitted = _diff(base, source)
+    diff, omitted = _diff(base, source_tip)
     if str(pipeline_ops.configuration().get("testCommand", "")).strip():
         tests = "The repository's test suite passed. It ran before this change was applied."
     else:

@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: execute-plan (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: execute-plan (both strategies: worktree-isolated and
+# lightweight).
 #
 # Consumes the optimization plan JSON produced by agent-analyze-plan and turns
 # each group into one commit. The plan parsing/validation front half (stdin

@@ -7,11 +7,11 @@ pipeline:
     - git rebase
     - update branch
 
-  # REQ-PIPELINE-035: the run parameters are declared as external inputs the
-  # caller supplies at trigger time (CLI/UI launch), not collected through
-  # mid-run interactive prompts. `source_branch` is required and selects the
-  # branch the run rebases; `target_branch` is optional and defaults to the
-  # config mainline. Referenced downstream as ${pipeline.<input_id>}.
+  # The run parameters are declared as external inputs the caller supplies at
+  # trigger time (CLI/UI launch), not collected through mid-run interactive
+  # prompts. `source_branch` is required and selects the branch the run
+  # rebases; `target_branch` is optional and defaults to the config mainline.
+  # Referenced downstream as ${pipeline.<input_id>}.
   inputs:
     source_branch:
       type: branch
@@ -35,8 +35,8 @@ pipeline:
       label: "Check Preconditions"
       script: git-ops:nodes/rebase/scripts/check-preconditions.sh
       # The check runs `git remote update`, a read-only fetch that reaches the
-      # workspace origin through the engine broker (REQ-SECURITY-012), so the node
-      # declares `fetch_origin`; it never pushes.
+      # workspace origin through the engine broker, so the node declares
+      # `fetch_origin`; it never pushes.
       capabilities:
         fetch_origin: true
       # `directory` is the checkout that holds the branch: the workspace, or the linked worktree
@@ -151,8 +151,8 @@ pipeline:
       label: "Push to Remote"
       script: git-ops:nodes/rebase/scripts/push-to-remote.sh
       # The force-with-lease push reaches the workspace origin only through the
-      # git publish broker (REQ-SECURITY-012), which publishes exactly the
-      # declared branch; the force form is subject to operator policy.
+      # git publish broker, which publishes exactly the declared branch; the
+      # force form is subject to operator policy.
       capabilities:
         publish_branch:
           branch: "${pipeline.source_branch}"

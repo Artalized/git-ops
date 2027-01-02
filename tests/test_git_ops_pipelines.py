@@ -61,16 +61,15 @@ _ROUTER_PIPELINE_IDS = ("rebase",)
 
 
 def _deploy_git_ops(workspace: Path) -> None:
-    """git-ops is first-party and resolves from the platform with no pack copy.
+    """git-ops resolves from the engine's pack source with no copy in the workspace.
 
-    REQ-PLATFORM-031 removed the workspace copy entirely, so the pack itself
-    needs nothing done to the workspace to resolve. REQ-PIPELINE-077 changed
-    that: every agent node now declares `model` on the pipeline node (the only
-    field the engine's `_validate_node_model` honors), so a workspace needs a
-    `.artalized/llm_model_mapping.json` mapping every logical name the pack's
-    pipelines declare — exactly what a real deployment always carries. This
-    writes the same mapping the artalized demo's `llm_model_mapping.json` ships
-    (copied to `tests/fixtures/`).
+    The pack needs nothing copied into the workspace to resolve, but its agent nodes
+    need one file there. Every agent node declares `model` on the pipeline node (the
+    only field the engine's `_validate_node_model` honors), so a workspace needs a
+    `.artalized/llm_model_mapping.json` mapping every logical name the pack's pipelines
+    declare — exactly what a real deployment always carries. This writes the same
+    mapping the artalized demo's `llm_model_mapping.json` ships (copied to
+    `tests/fixtures/`).
     """
     artalized_dir = workspace / ".artalized"
     artalized_dir.mkdir(parents=True, exist_ok=True)
@@ -97,14 +96,14 @@ class TestGitOpsPipelineStartup:
 
     @pytest.mark.parametrize("pipeline_id", _PIPELINE_IDS)
     def test_pipeline_validates_after_deploy(self, pipeline_id, tmp_path):
-        """validate_pipeline_startup raises nothing in a bare workspace (bug-004/bug-005)."""
+        """validate_pipeline_startup raises nothing in a bare workspace."""
         _deploy_git_ops(tmp_path)
         config = validate_pipeline_startup(tmp_path, _deployed_pipeline_path(tmp_path, pipeline_id))
         assert config.id == pipeline_id
 
     @pytest.mark.parametrize("pipeline_id", [name for name in _PIPELINE_IDS if name != "clean-up"])
     def test_every_agent_and_router_contract_resolves(self, pipeline_id, tmp_path):
-        """The default binding resolves a skill for every agent/agent_router node (bug-005)."""
+        """The default binding resolves a skill for every agent/agent_router node."""
         _deploy_git_ops(tmp_path)
         config = validate_pipeline_startup(tmp_path, _deployed_pipeline_path(tmp_path, pipeline_id))
         contract_nodes = [
@@ -141,9 +140,9 @@ class TestGitOpsPipelineStartup:
 
 
 class TestGitCommitDecomposedTopology:
-    """commit is the decomposed, fully-autonomous counterpart to the thin
-    REQ-WORKFLOWPACK-013 wrapper: deterministic script nodes plus exactly one
-    agent node, and no HITL node."""
+    """commit is decomposed and fully autonomous: deterministic script nodes plus
+    exactly one agent node, and no HITL node. A thin wrapper would instead hand
+    the whole job to one agent."""
 
     def test_exactly_one_agent_node(self, tmp_path):
         """The decomposed pipeline has exactly one agent node — the semantic
@@ -236,9 +235,9 @@ class TestGitCommitDecomposedTopology:
         )
 
     def test_default_binding_declares_only_streaming(self):
-        """REQ-PIPELINE-069 AC-005: the binding declares only what it changes --
-        `ai_tool` (inheritable from the pack manifest) and `resolve` (the
-        pack-of-pipeline identity default) are both now omitted."""
+        """The binding declares only what it changes -- `ai_tool` (inheritable from the
+        pack manifest) and `resolve` (the pack-of-pipeline identity default) are both
+        now omitted."""
         binding = PACK_ROOT / "bindings" / "commit.default.binding.yaml"
         body = yaml.safe_load(binding.read_text())["binding"]
         assert "ai_tool" not in body
@@ -260,7 +259,7 @@ class TestGitCommitDecomposedTopology:
 
 
 class TestGitOpsPipelineRouterContracts:
-    """Source pipelines must keep a contract on every agent_router node (bug-004)."""
+    """Source pipelines must keep a contract on every agent_router node."""
 
     @pytest.mark.parametrize("pipeline_id", _ROUTER_PIPELINE_IDS)
     def test_every_router_node_declares_a_contract(self, pipeline_id):
@@ -283,11 +282,10 @@ class TestGitOpsPipelineRouterContracts:
         router_nodes = [node for node in config.nodes if node.type == NodeType.AGENT_ROUTER]
         assert router_nodes, f"{pipeline_id} declares no agent_router nodes"
         for node in router_nodes:
-            # REQ-PLATFORM-046: startup resolution normalizes `node.contract`
-            # itself to its fully pack-qualified `<pack>:<name>` form, the same
-            # moment it resolves `node.skill` -- so the implicit-resolution
-            # case this test targets has both fields equal, rather than
-            # `node.skill` being `node.contract` reprefixed.
+            # Startup resolution normalizes `node.contract` itself to its fully
+            # pack-qualified `<pack>:<name>` form, the same moment it resolves
+            # `node.skill` -- so the implicit-resolution case this test targets has both
+            # fields equal, rather than `node.skill` being `node.contract` reprefixed.
             assert node.skill == node.contract, (
                 f"{pipeline_id} node '{node.id}' resolves contract "
                 f"'{node.contract}' to '{node.skill}' rather than to this pack"

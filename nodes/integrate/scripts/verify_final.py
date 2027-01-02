@@ -43,14 +43,21 @@ def main() -> None:
         state["final"] = results
         state["integration_head"] = head
         state["report"] = integration_report.render(state)
-        if head == state["target_sha"] and not blocked:
+        nothing_merged = head == state["target_sha"] and not blocked
+        if nothing_merged:
             integration.delete_branch(branch, head)
         integration.save_state(state)
     except pipeline_ops.PlanError as error:
         pipeline_ops.fail(f"integrate: {error}")
         return
     print(state["report"])
-    integration.write_outputs(offer=offer, blocked=blocked, report=state["report"])
+    integration.write_outputs(
+        offer=offer,
+        blocked=blocked,
+        report=state["report"],
+        target=state["target"],
+        integration_branch="" if nothing_merged else branch,
+    )
 
 
 if __name__ == "__main__":

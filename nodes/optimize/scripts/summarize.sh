@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: summarize (arch-003 terminal summary node).
+# Pipeline node: summarize (terminal summary node).
 #
 # The success-path terminal node. Runs after apply-to-working + cleanup-side-branch
 # have moved the source branch to the optimized history and torn down the scratch
@@ -101,13 +101,6 @@ else
     INTEGRITY_LINE="post-tree ${POST_TREE:0:7} (no pre-tree recorded)"
 fi
 
-# Caller working-tree disposition mirrors apply-to-working's two paths.
-if [[ "${SOURCE_IN_CALLER_TREE:-0}" == "1" ]]; then
-    WORKING_TREE_LINE="fast-forwarded in place; working-tree content unchanged"
-else
-    WORKING_TREE_LINE="untouched"
-fi
-
 {
     printf 'optimize: optimization applied\n'
     printf '\n'
@@ -122,7 +115,7 @@ fi
     printf '  New history (%s..%s):\n' "${TARGET_REF}" "${SOURCE_BRANCH}"
     git log --format='    %h  %s' "${TARGET_REF}..${SOURCE_BRANCH}"
     printf '\n'
-    printf '  Working tree  : %s\n' "${WORKING_TREE_LINE}"
+    printf '  Working tree  : untouched; only the branch moved\n'
     if [[ "${STRATEGY:-worktree-isolated}" == "lightweight" ]]; then
         printf '  Scratch       : none - lightweight rewrite materialized no worktree\n'
     else

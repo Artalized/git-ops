@@ -18,13 +18,13 @@
 # Covers everything before the staging, deterministically and without any human
 # prompt:
 #   - detects an in-progress interactive rebase (push is skipped later when set)
-#   - accepts an optional trigger-time target-branch input (arch-001): when
-#     supplied and different from the current checkout, switches to it BEFORE
-#     the mainline guard evaluates the checkout, so an explicit request to
-#     target the protected mainline branch is still guarded rather than
-#     bypassed. CLI invocation needs no equivalent knob — the shell's
-#     cwd/worktree already disambiguates the branch — so this only matters for
-#     UI-triggered runs, which have no other way to select a target branch.
+#   - accepts an optional trigger-time target-branch input: when supplied and
+#     different from the current checkout, switches to it BEFORE the mainline
+#     guard evaluates the checkout, so an explicit request to target the
+#     protected mainline branch is still guarded rather than bypassed. CLI
+#     invocation needs no equivalent knob — the shell's cwd/worktree already
+#     disambiguates the branch — so this only matters for UI-triggered runs,
+#     which have no other way to select a target branch.
 #   - detects the current branch and applies the DETERMINISTIC mainline guard:
 #     when the checkout is the protected mainline branch the guard routes by
 #     .artalized/config.json `mainline_commit_guard_fallback` to detach HEAD
@@ -38,8 +38,7 @@
 #
 # Stdin: JSON map {"message": "<optional wording>",
 #                  "target_branch": "<optional branch name>"} — the pipeline's
-#        external `inputs:` (REQ-PIPELINE-035), supplied by the caller at
-#        trigger time.
+#        external `inputs:`, supplied by the caller at trigger time.
 # Stdout: the routing token on its own last line — one of:
 #         `has-changes` (proceed to stage/plan/commit) or `no-changes` (no-op).
 # Side effects: writes run state to the shared commit.state file. When
@@ -117,7 +116,7 @@ fi
 MAINLINE_BRANCH=$(python3 "${SCRIPT_DIR}/../../../scripts/mainline.py")
 CURRENT_BRANCH=$(git branch --show-current || true)
 
-# Optional trigger-time target branch (arch-001): switch the caller's checkout
+# Optional trigger-time target branch: switch the caller's checkout
 # to it BEFORE the mainline guard evaluates CURRENT_BRANCH, so an explicit
 # request to target the protected mainline branch is still guarded rather than
 # landing there directly.

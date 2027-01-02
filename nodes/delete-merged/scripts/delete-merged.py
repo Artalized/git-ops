@@ -32,19 +32,60 @@ import merged_branches
 import pipeline_ops
 
 
-def _reason_to_stay(source: branch_topology.GitSource, name: str) -> str | None:
-    """Return why *name* cannot be deleted, or None when it can."""
+def _verdict(source: branch_topology.GitSource, name: str) -> tuple[str, str | None, str]:
+    """Return the branch that *name* means, why it has to stay, and how its parent took it.
+
+    The reason is None when the branch can go.
+    """
     configuration = pipeline_ops.configuration()
     branch = branch_topology.resolve_branch_topology(source, configuration, name)
     if branch is None:
-        return "it does not exist"
+        return name, "it does not exist", ""
+    name = branch["name"]
     kept = merged_branches.reasons_to_keep(source, configuration).get(name)
     if kept is not None:
-        return f"it is {kept}"
+        return name, f"it is {kept}", ""
     parent = branch["parentId"]
-    if parent is None or not merged_branches.is_merged(source, branch, parent):
-        return f"{parent or 'no parent'} does not have all of its work"
-    return None
+    if parent is None:
+        return name, "it has no parent branch here", ""
+    state = merged_branches.merge_state(source, branch, parent)
+    reason = None
+    taken = ""
+    if state == merged_branches.NOT_MERGED:
+        reason = f"{parent} does not have all of its work"
+    elif state == merged_branches.NO_MERGE_COMMIT:
+        reason = f"{parent} has no merge commit for it, so it is new or was fast-forwarded"
+    elif state == merged_branches.MERGE_COMMIT:
+        reason = _reason_of_dependents(source, configuration, name, parent)
+        taken = f", whose commits {parent} has through a merge commit"
+    return name, reason, taken
+
+
+def _verdict_or_doubt(
+    source: branch_topology.GitSource, name: str
+) -> tuple[str, str | None, str]:
+    """Return the verdict on *name*; a branch that git cannot judge has to stay."""
+    try:
+        verdict = _verdict(source, name)
+    except branch_topology.GitError as error:
+        verdict = name, f"git could not judge it: {error}", ""
+    return verdict
+
+
+def _reason_of_dependents(
+    source: branch_topology.GitSource, configuration: dict, name: str, parent: str
+) -> str | None:
+    """Return why branches that depend on *name* keep it, or None when none does."""
+    reason = None
+    children = merged_branches.branches_built_on(source, configuration, name)
+    if children:
+        reason = f"it is the parent of {', '.join(children)}"
+    else:
+        builders = merged_branches.branches_with_work_on(source, configuration, name, parent)
+        if builders:
+            verb = "builds" if len(builders) == 1 else "build"
+            reason = f"{', '.join(builders)} {verb} on it"
+    return reason
 
 
 def _delete(name: str) -> str | None:
@@ -71,11 +112,13 @@ def _clean_up(names: list[str]) -> list[str]:
     """Delete what may go of *names*, report each outcome, and return what stayed."""
     source = branch_topology.GitSource(pipeline_ops.workspace_root())
     kept = []
-    for name in names:
-        reason = _reason_to_stay(source, name)
+    for requested in names:
+        name, reason, taken = _verdict_or_doubt(source, requested)
         commit = _delete(name) if reason is None else None
         if commit is not None:
-            _report(f"Deleted {name}. To bring it back: git branch {shlex.quote(name)} {commit}")
+            _report(
+                f"Deleted {name}{taken}. To bring it back: git branch {shlex.quote(name)} {commit}"
+            )
         else:
             kept.append(f"{name}: {reason or 'git refused to delete it'}")
             _report(f"Kept {kept[-1]}")

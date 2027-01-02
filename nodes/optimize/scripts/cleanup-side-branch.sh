@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: cleanup-side-branch (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy).
+# Pipeline node: cleanup-side-branch (both strategies: worktree-isolated and
+# lightweight).
 #
 # worktree-isolated: removes the scratch worktree (git worktree remove) and
-# deletes the temporary "<source>-optimize" branch.
+# deletes the temporary "<source>-optimize" branch that was checked out in it.
+# A branch with that name that is not checked out there is not optimize's own
+# and is left as it is.
 #
 # lightweight: a no-op — there is no worktree or side branch to remove. The
 # rewrite's commit objects (referenced only by REBUILT_HEAD in the state file)
@@ -81,6 +83,13 @@ if [[ "${STRATEGY:-worktree-isolated}" == "lightweight" ]]; then
 else
     TEMP_BRANCH="${TEMP_BRANCH:-${SOURCE_BRANCH}-optimize}"
 
+    # Decided before the worktree is removed, because the worktree is what
+    # proves that the branch is optimize's own.
+    BRANCH_IS_OWN="false"
+    if scratch_branch_is_own "${TEMP_BRANCH}" "${WORKTREE_DIR:-$(scratch_worktree_path "${TEMP_BRANCH}")}"; then
+        BRANCH_IS_OWN="true"
+    fi
+
     # Remove the scratch worktree first — git refuses to delete a branch that is
     # still checked out in a worktree, so order matters.
     if [[ -n "${WORKTREE_DIR:-}" && -e "${WORKTREE_DIR}" ]]; then
@@ -94,6 +103,8 @@ else
 
     if ! git show-ref --verify --quiet "refs/heads/${TEMP_BRANCH}"; then
         echo "WARNING: branch '${TEMP_BRANCH}' does not exist; nothing to delete." >&2
+    elif [[ "${BRANCH_IS_OWN}" != "true" ]]; then
+        echo "WARNING: branch '${TEMP_BRANCH}' is not checked out in optimize's scratch worktree; it is left as it is." >&2
     else
         git branch -D "${TEMP_BRANCH}" >&2
         echo "Deleted side branch '${TEMP_BRANCH}'." >&2

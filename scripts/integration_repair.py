@@ -127,6 +127,22 @@ class Changes:
         (self.worktree / path).unlink(missing_ok=True)
         return []
 
+    def repaired_test_files(self, changed: set[str]) -> dict[str, list[str]]:
+        """Name the conflicted test files in *changed*, apart by what ``lost_tests`` can check.
+
+        It compares test names, so it checks nothing in a file where neither side has one
+        that it recognizes.
+        """
+        checked: list[str] = []
+        unrecognized: list[str] = []
+        for path in sorted(filter(integration_protected.is_test_path, self.conflicts & changed)):
+            sides = (
+                pipeline_ops.git_status("show", f"{revision}:{path}").stdout
+                for revision in (self.pre, self.sha)
+            )
+            (checked if any(map(_names, sides)) else unrecognized).append(path)
+        return {"names_checked": checked, "names_unrecognized": unrecognized}
+
     def lost_tests(self, tree: str) -> list[str]:
         """Return the conflicted test files whose result holds less than the two sides."""
         problems = []

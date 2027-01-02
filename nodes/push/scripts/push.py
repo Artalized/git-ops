@@ -55,7 +55,7 @@ _PUBLISH_ATTEMPTS = 2
 def _resolve(target: str) -> str:
     """Return the sha to publish, read under the workspace's write slot."""
     with pipeline_ops.exclusive_write(f"read {target} to publish"):
-        resolved = pipeline_ops.git_status("rev-parse", target)
+        resolved = pipeline_ops.git_status("rev-parse", pipeline_ops.branch_reference(target))
     if resolved.returncode != 0:
         raise pipeline_ops.PlanError(resolved.stderr.strip())
     return resolved.stdout.strip()

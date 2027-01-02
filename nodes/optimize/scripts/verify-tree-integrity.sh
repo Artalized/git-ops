@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Pipeline node: verify-tree-integrity (arch-002 worktree-isolated redesign;
-# REQ-PACK-015 lightweight strategy). This is the non-bypassable safety gate —
-# reused unmodified on both paths, only the source of CURRENT_TREE changes.
+# Pipeline node: verify-tree-integrity (both strategies: worktree-isolated and
+# lightweight). This is the non-bypassable safety gate — reused unmodified on
+# both paths, only the source of CURRENT_TREE changes.
 #
 # worktree-isolated: compares HEAD^{tree} INSIDE the scratch worktree to the
 # PRE_TREE captured by capture-pre-tree.sh. On abort BOTH the scratch worktree

@@ -15,12 +15,13 @@
 #
 # Pipeline node: summarize (success-path terminal).
 #
-# Synthesizes a human-readable result of the commit run so a completed run yields
-# a structured summary rather than a terse token (the arch-003 lesson from
-# optimize). Reports the branch, each created commit (short-SHA, message, and
-# the number of files it touched), and the push disposition. Its stdout is the
-# node output, persisted to node_runs.output and surfaced in the UI run monitor.
-# Read-only with respect to git; consumes and deletes the shared state file.
+# Synthesizes a human-readable result of the commit run so a completed run
+# yields a structured summary rather than a terse token (as the summarize node
+# of optimize does). Reports the branch, each created commit (short-SHA,
+# message, and the number of files it touched), and the push disposition. Its
+# stdout is the node output, persisted to node_runs.output and surfaced in the
+# UI run monitor. Read-only with respect to git; consumes and deletes the
+# shared state file.
 #
 # Stdin: ignored (consumed and discarded).
 # Stdout: the human-readable commit summary block.

@@ -1116,3 +1116,1396 @@ def test_abort_ends_the_run_as_failed(repository: Path) -> None:
     completed = run_node(node("abort", "abort.py"), repository, {"reason": "the suite failed"})
     assert completed.returncode == 1
     assert "the suite failed" in completed.stderr
+
+
+def git_directory_of(directory: Path) -> Path:
+    """Return the git directory of the working tree at *directory*."""
+    return Path(git_output(directory, "rev-parse", "--absolute-git-dir"))
+
+
+def position_of(directory: Path) -> str:
+    """Return the branch *directory* is on, or its commit when HEAD is detached."""
+    branch = subprocess.run(
+        ["git", "-C", str(directory), "symbolic-ref", "--quiet", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return branch or git_output(directory, "rev-parse", "HEAD")
+
+
+def start_operation(directory: Path, operation: str) -> str:
+    """Leave *operation* open in *directory* with no changed file, and return what git keeps for it.
+
+    Each one stops the way it does for a user: a rebase at a failing `exec` step, a
+    bisect at its first candidate, a merge before its commit, a cherry-pick on a
+    commit that is empty, and a patch series at a patch that does not apply.
+    """
+    commands = {
+        "rebase": [
+            ["checkout", "--quiet", "release/1.5"],
+            ["rebase", "--exec", "false", "master"],
+        ],
+        "bisect": [
+            ["checkout", "--quiet", "develop"],
+            ["bisect", "start"],
+            ["bisect", "bad"],
+            ["bisect", "good", "master"],
+        ],
+        "merge": [["merge", "--strategy=ours", "--no-commit", "release/1.5"]],
+        "cherry-pick": [
+            ["checkout", "--quiet", "-b", "empty-change"],
+            ["commit", "--quiet", "--allow-empty", "--message", "Empty change"],
+            ["checkout", "--quiet", "-"],
+            ["cherry-pick", "empty-change"],
+        ],
+        "patch series (git am)": [["am", str(directory / ".git" / "login-form.patch")]],
+    }
+    if operation == "patch series (git am)":
+        patch = git_output(directory, "format-patch", "-1", "--stdout", CONFLICTING_TASK)
+        (directory / ".git" / "login-form.patch").write_text(patch + "\n")
+    for command in commands[operation]:
+        subprocess.run(["git", "-C", str(directory), *command], capture_output=True, check=False)
+    marker = {
+        "rebase": "rebase-merge",
+        "bisect": "BISECT_LOG",
+        "merge": "MERGE_HEAD",
+        "cherry-pick": "CHERRY_PICK_HEAD",
+        "patch series (git am)": "rebase-apply",
+    }[operation]
+    assert (git_directory_of(directory) / marker).exists(), f"no {operation} was left open"
+    assert git_output(directory, "status", "--porcelain", "--untracked-files=no") == ""
+    return marker
+
+
+OPERATIONS = ["rebase", "bisect", "merge", "cherry-pick", "patch series (git am)"]
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_precheck_refuses_an_operation_in_progress_where_it_would_write(
+    repository: Path, operation: str
+) -> None:
+    marker = start_operation(repository, operation)
+    before = position_of(repository)
+
+    message = refused_precheck(repository, CLEAN_TASK, "integrate")
+
+    assert f"a {operation} is in progress in {repository}" in message
+    assert "Finish or abort it, then run again" in message
+    assert (git_directory_of(repository) / marker).exists()
+    assert position_of(repository) == before
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("branch", [CLEAN_TASK, CONFLICTING_TASK])
+def test_integrate_leaves_an_operation_that_was_started_after_the_precheck(
+    repository: Path, operation: str, branch: str
+) -> None:
+    """The write looks again, under the write lock: an approval can take hours.
+
+    With the conflicting task the write would fail and clean up after itself,
+    which must not end an operation that the run did not start.
+    """
+    marker = start_operation(repository, operation)
+    before = position_of(repository)
+    before_milestone = head_of(repository, MILESTONE)
+
+    completed = integrate(repository, branch, "integrate")
+
+    assert completed.returncode == 1
+    assert f"a {operation} is in progress in {repository}" in completed.stderr
+    assert (git_directory_of(repository) / marker).exists()
+    assert position_of(repository) == before
+    assert head_of(repository, MILESTONE) == before_milestone
+
+
+def test_an_operation_in_the_worktree_that_is_written_stops_the_run(repository: Path) -> None:
+    worktree = add_worktree(repository, MILESTONE)
+    fixture_repository.git(worktree, "merge", "--strategy=ours", "--no-commit", "release/1.5")
+    before = head_of(repository, MILESTONE)
+
+    message = refused_precheck(repository, CLEAN_TASK, "integrate")
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert f"a merge is in progress in {worktree}" in message
+    assert completed.returncode == 1
+    assert f"a merge is in progress in {worktree}" in completed.stderr
+    assert (git_directory_of(worktree) / "MERGE_HEAD").exists()
+    assert head_of(repository, MILESTONE) == before
+
+
+def test_precheck_refuses_a_branch_that_is_being_rebased_in_a_worktree(repository: Path) -> None:
+    """A rebase detaches HEAD, so git no longer lists the branch as open there."""
+    worktree = add_worktree(repository, CLEAN_TASK)
+    subprocess.run(
+        ["git", "-C", str(worktree), "rebase", "--exec", "false", f"{CLEAN_TASK}~1"],
+        capture_output=True,
+        check=False,
+    )
+    assert (git_directory_of(worktree) / "rebase-merge").exists()
+
+    message = refused_precheck(repository, CLEAN_TASK, "update")
+
+    assert f"a rebase of '{CLEAN_TASK}' is in progress in {worktree}" in message
+    assert (git_directory_of(worktree) / "rebase-merge").exists()
+
+
+def test_an_operation_in_a_working_tree_the_run_does_not_write_in_is_no_obstacle(
+    repository: Path,
+) -> None:
+    add_worktree(repository, CLEAN_TASK)
+    marker = start_operation(repository, "merge")
+
+    completed = integrate(repository, CLEAN_TASK, "update")
+
+    assert completed.returncode == 0, completed.stderr
+    assert (git_directory_of(repository) / marker).exists()
+
+
+def test_a_failed_integrate_keeps_an_edit_made_while_it_wrote(repository: Path) -> None:
+    """The hook saves a file the moment the run has switched to the milestone.
+
+    That is after the check for uncommitted changes, so only the recovery decides
+    whether the edit survives the conflict that follows.
+    """
+    write_hook(
+        repository,
+        "post-checkout",
+        '[ "$(git symbolic-ref --short HEAD)" = "milestone/v2-auth" ] || exit 0\n'
+        "[ -e .git/edited-once ] && exit 0\n"
+        "touch .git/edited-once\n"
+        'echo "saved while the run wrote" >> milestone.txt',
+    )
+    before = head_of(repository, MILESTONE)
+
+    completed = integrate(repository, CONFLICTING_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert (repository / "milestone.txt").read_text().endswith("saved while the run wrote\n")
+    assert head_of(repository, MILESTONE) == before
+    assert not (repository / ".git" / "SQUASH_MSG").exists()
+    assert (
+        git_output(repository, "status", "--porcelain", "--untracked-files=no") == "M milestone.txt"
+    )
+    # git will not switch away from the edit, and the run says where it left the workspace.
+    assert f"the workspace is left on '{MILESTONE}', expected 'master'" in completed.stderr
+
+
+def test_a_failed_integrate_keeps_an_edit_that_git_status_does_not_show(repository: Path) -> None:
+    fixture_repository.git(repository, "checkout", "--quiet", MILESTONE)
+    fixture_repository.git(repository, "update-index", "--assume-unchanged", "milestone.txt")
+    (repository / "milestone.txt").write_text("a local edit that git status hides\n")
+
+    completed = integrate(repository, CONFLICTING_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert (repository / "milestone.txt").read_text() == "a local edit that git status hides\n"
+    assert checked_out(repository) == MILESTONE
+
+
+@pytest.mark.parametrize("branch, returncode", [(CLEAN_TASK, 0), (CONFLICTING_TASK, 1)])
+def test_integrate_returns_a_detached_workspace_to_its_commit(
+    repository: Path, branch: str, returncode: int
+) -> None:
+    fixture_repository.git(repository, "checkout", "--quiet", "--detach", "develop")
+    before = head_of(repository, "HEAD")
+
+    completed = integrate(repository, branch, "integrate")
+
+    assert completed.returncode == returncode, completed.stderr
+    assert "could not be restored" not in completed.stderr
+    assert checked_out(repository) == "HEAD"
+    assert head_of(repository, "HEAD") == before
+
+
+def test_a_source_put_back_in_a_worktree_keeps_an_edit_made_meanwhile(repository: Path) -> None:
+    """The hook moves the milestone, so the fast-forward is refused, and saves a file.
+
+    The task is rebased by then and has to go back to its old commit. That move
+    takes the files with it and must keep the one that was edited.
+    """
+    set_task_strategy(repository, "rebase")
+    worktree = add_worktree(repository, CLEAN_TASK)
+    before = head_of(repository, CLEAN_TASK)
+    write_hook(
+        repository,
+        "post-rewrite",
+        f'moved=$(git commit-tree "{MILESTONE}^{{tree}}" -p {MILESTONE} -m "concurrent move")\n'
+        f'git update-ref refs/heads/{MILESTONE} "$moved"\n'
+        'echo "saved while the run wrote" >> widget.txt',
+    )
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert head_of(repository, CLEAN_TASK) == before
+    assert (worktree / "widget.txt").read_text().endswith("saved while the run wrote\n")
+    assert not (worktree / "milestone.txt").exists()
+
+
+# A formatter that rewrites a file of the merge and then refuses the commit.
+REWRITE_AND_REFUSE = 'echo "reformatted" >> widget.txt\nexit 1'
+
+
+@pytest.mark.parametrize(
+    "strategy, hook, record",
+    [("squash", "pre-commit", "SQUASH_MSG"), ("merge", "pre-merge-commit", "MERGE_HEAD")],
+)
+@pytest.mark.parametrize("target_is", ["not_checked_out", "checked_out", "in_a_worktree"])
+def test_a_merge_that_cannot_be_taken_back_is_left_and_reported(
+    repository: Path, strategy: str, hook: str, record: str, target_is: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    directory = repository
+    if target_is == "checked_out":
+        fixture_repository.git(repository, "checkout", "--quiet", MILESTONE)
+    if target_is == "in_a_worktree":
+        directory = add_worktree(repository, MILESTONE)
+    write_hook(repository, hook, REWRITE_AND_REFUSE)
+    before = head_of(repository, MILESTONE)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert (
+        f"the run's unfinished merge is still there in {directory} (branch '{MILESTONE}')"
+        in completed.stderr
+    )
+    assert f"git -C {directory} reset --hard" in completed.stderr
+    assert head_of(repository, MILESTONE) == before
+    # The run's files stay with the merge; no other checkout receives them.
+    assert checked_out(directory) == MILESTONE
+    assert (directory / "widget.txt").read_text().endswith("reformatted\n")
+    assert (git_directory_of(directory) / record).exists()
+    if target_is == "in_a_worktree":
+        assert git_output(repository, "status", "--porcelain", "--untracked-files=no") == ""
+    if target_is == "not_checked_out":
+        assert f"the workspace is left on '{MILESTONE}', expected 'master'" in completed.stderr
+
+    fixture_repository.git(directory, "reset", "--quiet", "--hard")
+    assert git_output(directory, "status", "--porcelain", "--untracked-files=no") == ""
+    assert not (git_directory_of(directory) / record).exists()
+
+
+def test_a_merge_is_reported_when_git_cannot_take_it_back(repository: Path) -> None:
+    write_hook(repository, "pre-commit", 'touch "$(git rev-parse --git-dir)/index.lock"\nexit 1')
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert (
+        f"the run's unfinished merge is still there in {repository} (branch '{MILESTONE}')"
+        in completed.stderr
+    )
+    assert "index.lock" in completed.stderr
+    assert checked_out(repository) == MILESTONE
+
+
+DRAFT_TASK = "task/draft-notes"
+
+
+def add_task_that_conflicts_at_one_commit(repository: Path) -> None:
+    """Branch a task whose tip merges cleanly with the milestone but whose rebase conflicts.
+
+    Its first commit adds the file that the milestone added meanwhile, and its
+    second removes it again, so only a replay commit by commit meets the clash.
+    """
+    fixture_repository.git(repository, "checkout", "--quiet", "-b", DRAFT_TASK, f"{MILESTONE}~1")
+    (repository / "notes.txt").write_text("Applies cleanly\n")
+    fixture_repository.git(repository, "add", "notes.txt")
+    fixture_repository.commit_file(repository, "milestone.txt", "Draft notes")
+    fixture_repository.git(repository, "rm", "--quiet", "milestone.txt")
+    fixture_repository.git(repository, "commit", "--quiet", "--message", "Drop the draft notes")
+    fixture_repository.commit_file(repository, "gadget.txt", "Gadget")
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+    set_task_strategy(repository, "rebase")
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+def test_a_failed_rebase_keeps_an_edit_that_git_status_does_not_show(
+    repository: Path, direction: str
+) -> None:
+    add_task_that_conflicts_at_one_commit(repository)
+    fixture_repository.git(repository, "checkout", "--quiet", DRAFT_TASK)
+    fixture_repository.git(repository, "update-index", "--assume-unchanged", "history.txt")
+    (repository / "history.txt").write_text("a local edit that git status hides\n")
+    before = head_of(repository, DRAFT_TASK)
+    precheck(repository, DRAFT_TASK, direction)
+
+    completed = integrate(repository, DRAFT_TASK, direction)
+
+    assert completed.returncode == 1
+    assert "could not be restored" not in completed.stderr
+    assert (repository / "history.txt").read_text() == "a local edit that git status hides\n"
+    assert checked_out(repository) == DRAFT_TASK
+    assert head_of(repository, DRAFT_TASK) == before
+    assert not (repository / ".git" / "rebase-merge").exists()
+    assert not (repository / "milestone.txt").exists()
+
+
+def change_during_the_rebase(repository: Path, command: str) -> None:
+    """Run *command* while the rebase merges `milestone.txt`, and let that merge fail."""
+    fixture_repository.git(repository, "config", "merge.meanwhile.driver", f"{command}; exit 1")
+    (repository / ".git" / "info" / "attributes").write_text("milestone.txt merge=meanwhile\n")
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+@pytest.mark.parametrize("in_a_worktree", [False, True])
+def test_a_failed_rebase_keeps_an_edit_made_while_it_ran(
+    repository: Path, direction: str, in_a_worktree: bool
+) -> None:
+    add_task_that_conflicts_at_one_commit(repository)
+    directory = repository
+    if in_a_worktree:
+        directory = add_worktree(repository, DRAFT_TASK)
+    else:
+        fixture_repository.git(repository, "checkout", "--quiet", DRAFT_TASK)
+    change_during_the_rebase(repository, "echo saved-while-rebasing >> history.txt")
+
+    completed = integrate(repository, DRAFT_TASK, direction)
+
+    assert completed.returncode == 1
+    assert (directory / "history.txt").read_text().endswith("saved-while-rebasing\n")
+    assert not (git_directory_of(directory) / "rebase-merge").exists()
+    assert checked_out(directory) == DRAFT_TASK
+
+
+def environment_with_git_wrapper(directory: Path, command: str, body: str) -> dict[str, str]:
+    """Return an environment whose `git` runs *body* for the command that holds *command*.
+
+    The nodes call `git -C <working tree> ...`, so `$2` in *body* is that tree,
+    and `$git` is the real git.
+    """
+    shim = directory / "git"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'git="{shutil.which("git")}"\n'
+        f'case "$*" in *"{command}"*)\n{body}\n;;\nesac\n'
+        'exec "$git" "$@"\n'
+    )
+    shim.chmod(0o755)
+    return {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"}
+
+
+def environment_where_git_refuses(directory: Path, refused: str) -> dict[str, str]:
+    """Return an environment whose `git` fails on the command that holds *refused*."""
+    return environment_with_git_wrapper(
+        directory, refused, 'echo "refused for the test" >&2\nexit 1'
+    )
+
+
+def integrate_in(
+    workspace: Path, branch: str, direction: str, environment: dict[str, str]
+) -> subprocess.CompletedProcess:
+    """Run the integrate node with *environment* in place of the test's own."""
+    return run_node(
+        node("apply-integration", "apply-integration.py"),
+        workspace,
+        {"gate": "autonomous", **derived_inputs(branch, direction)},
+        environment,
+    )
+
+
+@pytest.mark.parametrize("refused", ["reset --merge", "rebase --quit"])
+def test_a_rebase_that_cannot_be_taken_back_is_left_and_reported(
+    repository: Path, tmp_path: Path, refused: str
+) -> None:
+    add_task_that_conflicts_at_one_commit(repository)
+
+    completed = run_node(
+        node("apply-integration", "apply-integration.py"),
+        repository,
+        {"gate": "autonomous", **derived_inputs(DRAFT_TASK, "update")},
+        environment_where_git_refuses(tmp_path, refused),
+    )
+
+    assert completed.returncode == 1
+    assert (
+        f"the run's unfinished rebase is still there in {repository} (branch '{DRAFT_TASK}')"
+        in completed.stderr
+    ), completed.stderr
+    assert "refused for the test" in completed.stderr
+    assert f"git -C {repository} rebase --abort" in completed.stderr
+    assert (repository / ".git" / "rebase-merge").exists()
+
+
+def test_a_branch_that_cannot_be_checked_out_after_a_failed_rebase_is_reported(
+    repository: Path,
+) -> None:
+    """The edited file differs on the branch, so git will not switch back to it."""
+    add_task_that_conflicts_at_one_commit(repository)
+    change_during_the_rebase(repository, "echo saved-while-rebasing >> gadget.txt")
+
+    completed = integrate(repository, DRAFT_TASK, "update")
+
+    assert completed.returncode == 1
+    assert f"could not be switched back to '{DRAFT_TASK}'" in completed.stderr, completed.stderr
+    assert f"git -C {repository} checkout -f {DRAFT_TASK}" in completed.stderr
+    assert "saved-while-rebasing" in (repository / "gadget.txt").read_text()
+
+
+# An edit that is staged while the commit hook works, before the hook refuses the commit.
+STAGE_AND_REFUSE = 'echo "staged while the hook ran" >> history.txt\ngit add history.txt\nexit 1'
+
+
+@pytest.mark.parametrize(
+    "strategy, hook", [("squash", "pre-commit"), ("merge", "pre-merge-commit")]
+)
+def test_a_failed_write_keeps_an_edit_that_was_staged_meanwhile(
+    repository: Path, strategy: str, hook: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    write_hook(repository, hook, STAGE_AND_REFUSE)
+    before = head_of(repository, MILESTONE)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1
+    assert (
+        f"the run's unfinished merge is still there in {repository} (branch '{MILESTONE}') "
+        "because what is staged there is no longer what the run put there" in completed.stderr
+    ), completed.stderr
+    assert git_output(repository, "show", ":history.txt").endswith("staged while the hook ran")
+    assert (repository / "history.txt").read_text().endswith("staged while the hook ran\n")
+    assert checked_out(repository) == MILESTONE
+    assert head_of(repository, MILESTONE) == before
+
+
+def test_a_broken_working_tree_the_run_does_not_write_in_is_no_obstacle(
+    repository: Path, tmp_path: Path
+) -> None:
+    """A linked worktree whose `.git` file is gone cannot be asked for anything."""
+    broken = tmp_path / "elsewhere"
+    fixture_repository.git(repository, "worktree", "add", "--quiet", str(broken), "develop")
+    (broken / ".git").unlink()
+
+    assert precheck(repository, CLEAN_TASK, "integrate")["plan"]
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize("branch, returncode", [(CLEAN_TASK, 0), (CONFLICTING_TASK, 1)])
+def test_a_tag_named_like_the_starting_branch_does_not_detach_the_checkout(
+    repository: Path, branch: str, returncode: int
+) -> None:
+    fixture_repository.git(repository, "tag", "master", "develop")
+
+    completed = integrate(repository, branch, "integrate")
+
+    assert completed.returncode == returncode, completed.stderr
+    assert "could not be restored" not in completed.stderr
+    assert git_output(repository, "symbolic-ref", "HEAD") == "refs/heads/master"
+
+
+STAGED_DURING_A_REBASE = "staged while the rebase ran"
+NOT_THE_REBASE_ALONE = "because what is staged there is not only what the rebase put there"
+
+
+def assert_rebase_left_with_the_staged_edit(
+    completed: subprocess.CompletedProcess, directory: Path
+) -> None:
+    assert completed.returncode == 1
+    assert NOT_THE_REBASE_ALONE in completed.stderr, completed.stderr
+    assert f"git -C {directory} rebase --abort" in completed.stderr
+    assert (directory / "history.txt").read_text().endswith(f"{STAGED_DURING_A_REBASE}\n")
+    assert git_output(directory, "show", ":history.txt").endswith(STAGED_DURING_A_REBASE)
+    assert (git_directory_of(directory) / "rebase-merge").exists()
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+@pytest.mark.parametrize("in_a_worktree", [False, True])
+def test_an_edit_staged_before_the_rebase_starts_is_kept(
+    repository: Path, direction: str, in_a_worktree: bool
+) -> None:
+    """git stops on the changed index without a conflict, and nothing was being applied."""
+    set_task_strategy(repository, "rebase")
+    directory = add_worktree(repository, CLEAN_TASK) if in_a_worktree else repository
+    write_hook(
+        repository,
+        "pre-rebase",
+        f'echo "{STAGED_DURING_A_REBASE}" >> history.txt\ngit add history.txt',
+    )
+
+    completed = integrate(repository, CLEAN_TASK, direction)
+
+    assert_rebase_left_with_the_staged_edit(completed, directory)
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+def test_an_edit_staged_while_the_rebase_is_stopped_is_kept(
+    repository: Path, tmp_path: Path, direction: str
+) -> None:
+    add_task_that_conflicts_at_one_commit(repository)
+    environment = environment_with_git_wrapper(
+        tmp_path,
+        f"rebase {MILESTONE}",
+        '"$git" "$@"\nstatus=$?\ncd "$2"\n'
+        f'echo "{STAGED_DURING_A_REBASE}" >> history.txt\n'
+        '"$git" add history.txt\nexit $status',
+    )
+
+    completed = integrate_in(repository, DRAFT_TASK, direction, environment)
+
+    assert_rebase_left_with_the_staged_edit(completed, repository)
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+def test_a_plain_rebase_conflict_is_taken_back(repository: Path, direction: str) -> None:
+    """What the rebase itself staged for the commit it stopped at is not in the way."""
+    add_task_that_conflicts_at_one_commit(repository)
+    before = head_of(repository, DRAFT_TASK)
+
+    completed = integrate(repository, DRAFT_TASK, direction)
+
+    assert completed.returncode == 1
+    assert "could not be restored" not in completed.stderr, completed.stderr
+    assert not (repository / ".git" / "rebase-merge").exists()
+    assert checked_out(repository) == "master"
+    assert head_of(repository, DRAFT_TASK) == before
+    assert git_output(repository, "status", "--porcelain", "--untracked-files=no") == ""
+
+
+@pytest.mark.parametrize("in_a_worktree", [False, True])
+def test_a_commit_added_to_the_rebased_source_stays_on_it(
+    repository: Path, tmp_path: Path, in_a_worktree: bool
+) -> None:
+    """Both a commit on the source and a moved target fall between the rebase and the landing."""
+    set_task_strategy(repository, "rebase")
+    before = head_of(repository, CLEAN_TASK)
+    if in_a_worktree:
+        worktree = add_worktree(repository, CLEAN_TASK)
+        commit_on_source = f'"$git" -C "{worktree}" commit --quiet --allow-empty -m "Added late"'
+    else:
+        commit_on_source = (
+            f'added=$("$git" commit-tree "{CLEAN_TASK}^{{tree}}" -p {CLEAN_TASK} -m "Added late")\n'
+            f'"$git" update-ref refs/heads/{CLEAN_TASK} "$added"'
+        )
+    environment = environment_with_git_wrapper(
+        tmp_path,
+        "merge --ff-only",
+        f"{commit_on_source}\n"
+        f'moved=$("$git" commit-tree "{MILESTONE}^{{tree}}" -p {MILESTONE} -m "concurrent move")\n'
+        f'"$git" update-ref refs/heads/{MILESTONE} "$moved"',
+    )
+
+    completed = integrate_in(repository, CLEAN_TASK, "integrate", environment)
+
+    assert completed.returncode == 1
+    assert git_output(repository, "log", "-1", "--format=%s", CLEAN_TASK) == "Added late"
+    added = head_of(repository, CLEAN_TASK)
+    assert (
+        f"branch '{CLEAN_TASK}' got new commits after the run rebased it, so it is left at "
+        f"{added}; before the run it was at {before}" in completed.stderr
+    ), completed.stderr
+
+
+@pytest.mark.parametrize(
+    "strategy, users_operation, record",
+    [
+        ("squash", "merge --quiet --strategy=ours --no-commit release/1.5", "MERGE_HEAD"),
+        ("merge", "merge --quiet --strategy=ours --no-commit release/1.5", "MERGE_HEAD"),
+        ("rebase", "rebase --quiet --exec false release/1.5", "rebase-merge"),
+    ],
+)
+def test_an_operation_started_during_the_runs_checkout_is_left_alone(
+    repository: Path, tmp_path: Path, strategy: str, users_operation: str, record: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    before = head_of(repository, MILESTONE)
+    environment = environment_with_git_wrapper(
+        tmp_path,
+        f"checkout {MILESTONE}",
+        f'"$git" "$@" || exit 1\n"$git" -C "$2" {users_operation}\nexit 0',
+    )
+
+    completed = integrate_in(repository, CLEAN_TASK, "integrate", environment)
+
+    assert completed.returncode == 1
+    operation = users_operation.split()[0]
+    assert (
+        f"a {operation} was started in {repository} while the run was writing" in completed.stderr
+    ), completed.stderr
+    assert (repository / ".git" / record).exists()
+    if operation == "merge":
+        assert checked_out(repository) == MILESTONE
+        assert head_of(repository, MILESTONE) == before
+
+
+USERS_MERGE = "merge --quiet --strategy=ours --no-commit release/1.5"
+
+# The git command that finishes the write of each strategy and direction, and
+# the branch the workspace is on when it has run.
+LAST_WRITE_COMMANDS = [
+    ("squash", "integrate", "commit --message", MILESTONE),
+    ("merge", "integrate", "merge --no-ff", MILESTONE),
+    ("rebase", "integrate", "merge --ff-only", MILESTONE),
+    ("merge", "update", "merge --no-ff", CLEAN_TASK),
+    ("rebase", "update", f"rebase {MILESTONE}", CLEAN_TASK),
+]
+
+
+@pytest.mark.parametrize("strategy, direction, last_write, written", LAST_WRITE_COMMANDS)
+def test_a_merge_started_after_a_successful_write_is_left_open_and_reported(
+    repository: Path, tmp_path: Path, strategy: str, direction: str, last_write: str, written: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    before = head_of(repository, written)
+    environment = environment_with_git_wrapper(
+        tmp_path, last_write, f'"$git" "$@" || exit 1\n"$git" -C "$2" {USERS_MERGE}\nexit 0'
+    )
+
+    completed = integrate_in(repository, CLEAN_TASK, direction, environment)
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, written) != before
+    assert f"integrate: {written} is now at " in completed.stdout
+    assert (repository / ".git" / "MERGE_HEAD").exists()
+    assert checked_out(repository) == written
+    said = " ".join(completed.stdout.split())
+    assert (
+        f"the write is done, but the checkout in {repository} is left on '{written}' and was "
+        "not put back on 'master', because a merge was started there while the run was writing"
+    ) in said
+    assert f"Finish or abort it, then run 'git -C {repository} checkout master'" in said
+
+
+@pytest.mark.parametrize("strategy, direction, last_write, written", LAST_WRITE_COMMANDS)
+def test_a_switch_back_that_git_refuses_is_reported_after_a_successful_write(
+    repository: Path, tmp_path: Path, strategy: str, direction: str, last_write: str, written: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    before = head_of(repository, written)
+    # `history.txt` differs between `master` and the branch that is written, so
+    # git refuses to switch back over an edit to it.
+    environment = environment_with_git_wrapper(
+        tmp_path,
+        last_write,
+        '"$git" "$@" || exit 1\necho "edited meanwhile" >> "$2/history.txt"\nexit 0',
+    )
+    headline = tmp_path / "headline.txt"
+    environment["ARTALIZED_HEADLINE_FILE"] = str(headline)
+
+    completed = integrate_in(repository, CLEAN_TASK, direction, environment)
+
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, written) != before
+    assert checked_out(repository) == written
+    assert (repository / "history.txt").read_text().endswith("edited meanwhile\n")
+    said = " ".join(completed.stdout.split())
+    assert (
+        f"the write is done, but the checkout in {repository} is left on '{written}' and was "
+        "not put back on 'master', because git would not switch back ("
+    ) in said
+    assert f"Clear what is in the way, then run 'git -C {repository} checkout master'" in said
+    shown = headline.read_text()
+    assert shown.startswith("integrate: the write is done, but the checkout in ")
+    assert shown.endswith("checkout master'\n")
+
+
+def test_a_write_on_the_branch_the_user_is_on_says_nothing_about_the_checkout(
+    repository: Path, tmp_path: Path
+) -> None:
+    fixture_repository.git(repository, "checkout", "--quiet", MILESTONE)
+    headline = tmp_path / "headline.txt"
+    environment = {**os.environ, "ARTALIZED_HEADLINE_FILE": str(headline)}
+
+    completed = integrate_in(repository, CLEAN_TASK, "integrate", environment)
+
+    assert completed.returncode == 0, completed.stderr
+    assert checked_out(repository) == MILESTONE
+    assert "the write is done, but" not in completed.stdout
+    assert not headline.exists()
+
+
+IN_THE_WAY = "local.cfg"
+MINE = "my own settings\n"
+
+
+def track_on(repository: Path, branch: str, name: str = IN_THE_WAY) -> None:
+    """Commit a file *name* on *branch*, and leave the workspace on `master`."""
+    fixture_repository.git(repository, "checkout", "--quiet", branch)
+    (repository / name).parent.mkdir(parents=True, exist_ok=True)
+    (repository / name).write_text("tracked\n")
+    fixture_repository.git(repository, "add", "--force", name)
+    fixture_repository.git(repository, "commit", "--quiet", "--message", f"Track {name}")
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+
+
+def ignore(repository: Path, pattern: str) -> None:
+    """Ignore *pattern* in every working tree of *repository*, without a commit."""
+    with (repository / ".git" / "info" / "exclude").open("a", encoding="utf-8") as handle:
+        handle.write(f"{pattern}\n")
+
+
+def state_of(repository: Path) -> tuple[str, str, str]:
+    """Return where the workspace is, and where the two branches of the clean task are."""
+    return (
+        position_of(repository),
+        head_of(repository, f"refs/heads/{CLEAN_TASK}"),
+        head_of(repository, f"refs/heads/{MILESTONE}"),
+    )
+
+
+def assert_refused_for_files_in_the_way(message: str, directory: Path, *names: str) -> None:
+    said = " ".join(message.split())
+    assert (
+        f"{directory} holds files that git does not track there, and the run would overwrite or "
+        "delete them"
+    ) in said
+    assert f"because the run writes a file in the same place: {', '.join(names)}. Move them out" in said
+    assert said.endswith("then run again. Nothing was changed")
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+@pytest.mark.parametrize("tracked_on", [CLEAN_TASK, MILESTONE])
+def test_precheck_refuses_an_ignored_file_that_a_branch_of_the_run_tracks(
+    repository: Path, direction: str, tracked_on: str
+) -> None:
+    track_on(repository, tracked_on)
+    ignore(repository, IN_THE_WAY)
+    (repository / IN_THE_WAY).write_text(MINE)
+    before = state_of(repository)
+
+    message = refused_precheck(repository, CLEAN_TASK, direction)
+
+    assert_refused_for_files_in_the_way(message, repository, IN_THE_WAY)
+    assert (repository / IN_THE_WAY).read_text() == MINE
+    assert state_of(repository) == before
+
+
+@pytest.mark.parametrize("strategy", ["squash", "merge", "rebase"])
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+@pytest.mark.parametrize("starting_on", ["master", "the branch that is written"])
+def test_integrate_keeps_an_ignored_file_that_a_branch_of_the_run_tracks(
+    repository: Path, strategy: str, direction: str, starting_on: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    source, target = (
+        (CLEAN_TASK, MILESTONE) if direction == "integrate" else (MILESTONE, CLEAN_TASK)
+    )
+    track_on(repository, source)
+    ignore(repository, IN_THE_WAY)
+    if starting_on != "master":
+        fixture_repository.git(repository, "checkout", "--quiet", target)
+    (repository / IN_THE_WAY).write_text(MINE)
+    before = state_of(repository)
+
+    completed = integrate(repository, CLEAN_TASK, direction)
+
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, IN_THE_WAY)
+    assert (repository / IN_THE_WAY).read_text() == MINE
+    assert state_of(repository) == before
+
+
+def test_an_ignored_file_in_the_worktree_that_is_written_stops_the_run(repository: Path) -> None:
+    track_on(repository, CLEAN_TASK)
+    ignore(repository, IN_THE_WAY)
+    worktree = add_worktree(repository, MILESTONE)
+    (worktree / IN_THE_WAY).write_text(MINE)
+    before = state_of(repository)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, worktree, IN_THE_WAY)
+    assert (worktree / IN_THE_WAY).read_text() == MINE
+    assert state_of(repository) == before
+
+
+def test_an_ignored_file_that_only_a_replayed_commit_has_stops_a_rebase(repository: Path) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK)
+    fixture_repository.git(repository, "checkout", "--quiet", CLEAN_TASK)
+    fixture_repository.git(repository, "rm", "--quiet", IN_THE_WAY)
+    fixture_repository.git(repository, "commit", "--quiet", "--message", f"Remove {IN_THE_WAY}")
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+    ignore(repository, IN_THE_WAY)
+    (repository / IN_THE_WAY).write_text(MINE)
+    before = state_of(repository)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, IN_THE_WAY)
+    assert (repository / IN_THE_WAY).read_text() == MINE
+    assert state_of(repository) == before
+
+
+@pytest.mark.parametrize(
+    "tracked, mine, named",
+    [
+        ("cache/index.txt", "cache", "cache"),
+        ("cache", "cache/mine.bin", "cache/mine.bin"),
+    ],
+)
+def test_an_ignored_file_where_a_folder_has_to_be_stops_the_run_and_the_reverse(
+    repository: Path, tracked: str, mine: str, named: str
+) -> None:
+    track_on(repository, CLEAN_TASK, tracked)
+    ignore(repository, "cache")
+    (repository / mine).parent.mkdir(parents=True, exist_ok=True)
+    (repository / mine).write_text(MINE)
+    before = state_of(repository)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, named)
+    assert (repository / mine).read_text() == MINE
+    assert state_of(repository) == before
+
+
+def test_precheck_names_an_untracked_file_that_is_in_the_way(repository: Path) -> None:
+    track_on(repository, CLEAN_TASK)
+    (repository / IN_THE_WAY).write_text(MINE)
+
+    message = refused_precheck(repository, CLEAN_TASK, "integrate")
+
+    assert_refused_for_files_in_the_way(message, repository, IN_THE_WAY)
+    assert (repository / IN_THE_WAY).read_text() == MINE
+
+
+def test_more_files_in_the_way_than_are_named_are_counted(repository: Path) -> None:
+    names = [f"settings/{number}.cfg" for number in range(7)]
+    for name in names:
+        track_on(repository, CLEAN_TASK, name)
+    ignore(repository, "settings")
+    for name in names:
+        (repository / name).parent.mkdir(exist_ok=True)
+        (repository / name).write_text(MINE)
+
+    message = refused_precheck(repository, CLEAN_TASK, "integrate")
+
+    said = " ".join(message.split())
+    assert f"because the run writes a file in the same place: {', '.join(names[:5])} and 2 more. Move them out" in said
+
+
+@pytest.mark.parametrize("strategy", ["squash", "rebase"])
+def test_ignored_files_that_no_branch_of_the_run_tracks_are_no_obstacle(
+    repository: Path, strategy: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    track_on(repository, CLEAN_TASK, "build/notes.txt")
+    ignore(repository, "*.o")
+    ignore(repository, "node_modules")
+    kept = [repository / "build" / "widget.o", repository / "node_modules" / "package" / "index.js"]
+    for path in kept:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(MINE)
+    precheck(repository, CLEAN_TASK, "integrate")
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+    assert [path.read_text() for path in kept] == [MINE, MINE]
+    assert "notes.txt" in git_output(repository, "ls-tree", "-r", "--name-only", MILESTONE)
+    assert checked_out(repository) == "master"
+
+
+def add_tag_on_an_older_commit(repository: Path, name: str) -> None:
+    """Give a tag the name of a branch, at a commit that the branch left behind."""
+    fixture_repository.git(repository, "tag", name, "develop")
+
+
+@pytest.mark.parametrize("strategy", ["squash", "merge", "rebase"])
+def test_a_tag_named_like_the_task_branch_does_not_hide_it_from_a_land(
+    repository: Path, strategy: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    add_tag_on_an_older_commit(repository, CLEAN_TASK)
+
+    plan = json.loads(precheck(repository, CLEAN_TASK, "integrate")["plan"])
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert (plan["source"], plan["target"]) == (CLEAN_TASK, MILESTONE)
+    assert completed.returncode == 0, completed.stderr
+    landed = git_output(repository, "show", f"refs/heads/{MILESTONE}:widget.txt")
+    assert landed == "Widget scaffold\nWidget states"
+    assert git_output(repository, "symbolic-ref", "HEAD") == "refs/heads/master"
+
+
+@pytest.mark.parametrize("strategy", ["merge", "rebase"])
+@pytest.mark.parametrize("tagged", [CLEAN_TASK, MILESTONE])
+def test_a_tag_named_like_a_branch_does_not_change_what_an_update_brings(
+    repository: Path, strategy: str, tagged: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    add_tag_on_an_older_commit(repository, tagged)
+
+    completed = integrate(repository, CLEAN_TASK, "update")
+
+    assert completed.returncode == 0, completed.stderr
+    task = f"refs/heads/{CLEAN_TASK}"
+    assert git_output(repository, "show", f"{task}:milestone.txt") == "Milestone notes"
+    assert git_output(repository, "show", f"{task}:widget.txt") == "Widget scaffold\nWidget states"
+    assert git_output(repository, "rev-list", "--count", f"{task}..refs/heads/{MILESTONE}") == "0"
+
+
+@pytest.mark.parametrize("strategy", ["squash", "merge", "rebase"])
+def test_a_tag_named_like_the_parent_does_not_change_where_a_branch_lands(
+    repository: Path, strategy: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    add_tag_on_an_older_commit(repository, MILESTONE)
+    develop = head_of(repository, "refs/heads/develop")
+    milestone = head_of(repository, f"refs/heads/{MILESTONE}")
+
+    plan = json.loads(precheck(repository, CLEAN_TASK, "integrate")["plan"])
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert plan["target"] == MILESTONE
+    assert completed.returncode == 0, completed.stderr
+    assert head_of(repository, "refs/heads/develop") == develop
+    assert head_of(repository, f"refs/heads/{MILESTONE}") != milestone
+    landed = git_output(repository, "show", f"refs/heads/{MILESTONE}:widget.txt")
+    assert landed == "Widget scaffold\nWidget states"
+    assert f"integrate: {MILESTONE} is now at " in completed.stdout
+    reported = completed.stdout.strip().rsplit(" ", 1)[1]
+    assert head_of(repository, f"refs/heads/{MILESTONE}").startswith(reported)
+
+
+def test_a_conflict_is_found_between_the_branches_and_not_a_tag(repository: Path) -> None:
+    add_tag_on_an_older_commit(repository, CONFLICTING_TASK)
+
+    message = refused_precheck(repository, CONFLICTING_TASK, "integrate")
+
+    assert f"{CONFLICTING_TASK} and {MILESTONE} conflict in history.txt" in message
+
+
+def test_the_review_gets_the_branch_and_not_a_tag_with_its_name(repository: Path) -> None:
+    add_tag_on_an_older_commit(repository, CLEAN_TASK)
+
+    text = described_change(repository, CLEAN_TASK, "integrate")
+
+    assert f"Commits that {MILESTONE} receives (2)" in text
+    assert "+Widget states" in text
+
+
+def test_a_merge_commit_names_the_branch_as_before(repository: Path) -> None:
+    set_task_strategy(repository, "merge")
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+    subject = git_output(repository, "log", "-1", "--format=%s", MILESTONE)
+    assert subject == f"Merge branch '{CLEAN_TASK}' into {MILESTONE}"
+
+
+def test_push_publishes_the_branch_and_not_a_tag_with_its_name(
+    repository: Path, tmp_path: Path
+) -> None:
+    remote = tmp_path / "remote.git"
+    publishing_repository(repository, remote)
+    add_tag_on_an_older_commit(repository, MILESTONE)
+
+    completed = run_node(
+        node("push", "push.py"), repository, derived_inputs(CLEAN_TASK, "integrate")
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert f"push: {MILESTONE} published to origin" in completed.stdout
+    published = git_output(remote, "rev-parse", f"refs/heads/{MILESTONE}")
+    assert published == head_of(repository, f"refs/heads/{MILESTONE}")
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+def test_the_name_git_gives_a_branch_beside_a_tag_means_the_branch(
+    repository: Path, direction: str
+) -> None:
+    add_tag_on_an_older_commit(repository, CLEAN_TASK)
+
+    plan = json.loads(precheck(repository, f"heads/{CLEAN_TASK}", direction)["plan"])
+    completed = integrate(repository, f"heads/{CLEAN_TASK}", direction)
+
+    assert (plan["branch"], plan["branchId"]) == (CLEAN_TASK, CLEAN_TASK)
+    assert {plan["source"], plan["target"]} == {CLEAN_TASK, MILESTONE}
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_a_branch_whose_name_starts_with_heads_is_not_taken_for_another(repository: Path) -> None:
+    fixture_repository.git(repository, "branch", f"heads/{CLEAN_TASK}", CLEAN_TASK)
+
+    plan = json.loads(precheck(repository, f"heads/{CLEAN_TASK}", "update")["plan"])
+
+    assert plan["branch"] == f"heads/{CLEAN_TASK}"
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+def test_a_file_outside_the_folder_the_run_starts_in_is_seen(
+    repository: Path, direction: str
+) -> None:
+    track_on(repository, CLEAN_TASK if direction == "integrate" else MILESTONE, "root.cfg")
+    ignore(repository, "root.cfg")
+    (repository / "root.cfg").write_text(MINE)
+    project = repository / "app"
+    project.mkdir()
+    before = state_of(repository)
+
+    message = refused_precheck(project, CLEAN_TASK, direction)
+    completed = integrate(project, CLEAN_TASK, direction)
+
+    assert_refused_for_files_in_the_way(message, repository, "root.cfg")
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, "root.cfg")
+    assert (repository / "root.cfg").read_text() == MINE
+    assert state_of(repository) == before
+
+
+def test_a_file_inside_a_nested_repository_is_in_the_way(repository: Path) -> None:
+    track_on(repository, CLEAN_TASK, "vendor/lib/x.txt")
+    ignore(repository, "vendor")
+    clone = repository / "vendor" / "lib"
+    clone.mkdir(parents=True)
+    fixture_repository.git(clone, "init", "--quiet")
+    (clone / "x.txt").write_text(MINE)
+    before = state_of(repository)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, "vendor/lib/x.txt")
+    assert (clone / "x.txt").read_text() == MINE
+    assert state_of(repository) == before
+
+
+def test_a_tracked_file_under_a_second_spelling_is_not_in_the_way(repository: Path) -> None:
+    # A file system that does not tell upper case from lower case answers for
+    # both spellings with one file; a hard link does the same here.
+    track_on(repository, CLEAN_TASK, "History.txt")
+    os.link(repository / "history.txt", repository / "History.txt")
+
+    precheck(repository, CLEAN_TASK, "integrate")
+
+
+def add_submodule_entry(repository: Path, branch: str, name: str) -> None:
+    """Commit a submodule entry *name* on *branch*, and leave the workspace on `master`."""
+    fixture_repository.git(repository, "checkout", "--quiet", branch)
+    commit = head_of(repository, "HEAD")
+    fixture_repository.git(repository, "update-index", "--add", "--cacheinfo", f"160000,{commit},{name}")
+    fixture_repository.git(repository, "commit", "--quiet", "--message", f"Add {name}")
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+
+
+@pytest.mark.parametrize("strategy", ["squash", "rebase"])
+def test_a_folder_left_by_a_submodule_does_not_stop_a_run(
+    repository: Path, strategy: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    add_submodule_entry(repository, CLEAN_TASK, "sub")
+    # Git leaves the folder of a submodule behind when it switches away.
+    (repository / "sub").mkdir(exist_ok=True)
+    (repository / "sub" / "edited.txt").write_text(MINE)
+    precheck(repository, CLEAN_TASK, "integrate")
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+    assert (repository / "sub" / "edited.txt").read_text() == MINE
+
+
+def test_an_ignored_file_at_the_path_of_a_submodule_stops_the_run(repository: Path) -> None:
+    add_submodule_entry(repository, CLEAN_TASK, "sub")
+    shutil.rmtree(repository / "sub", ignore_errors=True)
+    ignore(repository, "sub")
+    (repository / "sub").write_text(MINE)
+
+    message = refused_precheck(repository, CLEAN_TASK, "integrate")
+
+    assert_refused_for_files_in_the_way(message, repository, "sub")
+
+
+@pytest.mark.parametrize("annotation", [(), ("--annotate", "--message", "TAGMSG")])
+@pytest.mark.parametrize(
+    "direction, merged, written",
+    [("integrate", CLEAN_TASK, MILESTONE), ("update", MILESTONE, CLEAN_TASK)],
+)
+def test_a_tag_at_the_tip_of_a_branch_is_not_merged_in_its_place(
+    repository: Path, annotation: tuple[str, ...], direction: str, merged: str, written: str
+) -> None:
+    set_task_strategy(repository, "merge")
+    fixture_repository.git(repository, "tag", *annotation, merged, f"refs/heads/{merged}")
+
+    completed = integrate(repository, CLEAN_TASK, direction)
+
+    assert completed.returncode == 0, completed.stderr
+    message = git_output(repository, "log", "-1", "--format=%B", f"refs/heads/{written}")
+    assert message == f"Merge branch 'refs/heads/{merged}' into {written}"
+    assert "TAGMSG" not in message
+
+
+def stop_tracking_on_the_milestone(repository: Path, name: str) -> None:
+    """Keep *name* on the task, and remove it from the milestone's index only."""
+    track_on(repository, MILESTONE, name)
+    fixture_repository.git(repository, "checkout", "--quiet", CLEAN_TASK)
+    fixture_repository.git(repository, "merge", "--quiet", "--no-edit", MILESTONE)
+    fixture_repository.git(repository, "checkout", "--quiet", MILESTONE)
+    fixture_repository.git(repository, "rm", "--quiet", "--cached", name)
+    fixture_repository.git(repository, "commit", "--quiet", "--message", f"Stop tracking {name}")
+    (repository / name).unlink()
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+    ignore(repository, name)
+
+
+@pytest.mark.parametrize("strategy", ["squash", "merge"])
+@pytest.mark.parametrize("starting_on", ["master", MILESTONE])
+def test_a_file_that_the_parent_stopped_tracking_is_left_alone(
+    repository: Path, strategy: str, starting_on: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    stop_tracking_on_the_milestone(repository, ".env")
+    fixture_repository.git(repository, "checkout", "--quiet", starting_on)
+    (repository / ".env").write_text(MINE)
+    precheck(repository, CLEAN_TASK, "integrate")
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+    assert (repository / ".env").read_bytes() == MINE.encode()
+    landed = git_output(repository, "show", f"{MILESTONE}:widget.txt")
+    assert landed == "Widget scaffold\nWidget states"
+
+
+def test_a_rebase_still_stops_for_a_file_that_the_parent_stopped_tracking(repository: Path) -> None:
+    set_task_strategy(repository, "rebase")
+    stop_tracking_on_the_milestone(repository, ".env")
+    (repository / ".env").write_text(MINE)
+
+    message = refused_precheck(repository, CLEAN_TASK, "integrate")
+
+    assert_refused_for_files_in_the_way(message, repository, ".env")
+
+
+@pytest.mark.parametrize("strategy", ["squash", "merge", "rebase"])
+def test_a_file_where_a_renamed_folder_takes_a_new_file_stops_the_run(
+    repository: Path, strategy: str
+) -> None:
+    set_task_strategy(repository, strategy)
+    fixture_repository.git(repository, "config", "merge.directoryRenames", "true")
+    track_on(repository, MILESTONE, "old/kept.txt")
+    fixture_repository.git(repository, "checkout", "--quiet", CLEAN_TASK)
+    fixture_repository.git(repository, "merge", "--quiet", "--no-edit", MILESTONE)
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+    track_on(repository, CLEAN_TASK, "old/new.cfg")
+    fixture_repository.git(repository, "checkout", "--quiet", MILESTONE)
+    fixture_repository.git(repository, "mv", "old", "new")
+    fixture_repository.git(repository, "commit", "--quiet", "--message", "Rename the folder")
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+    ignore(repository, "new.cfg")
+    (repository / "new").mkdir(exist_ok=True)
+    (repository / "new" / "new.cfg").write_text(MINE)
+    before = state_of(repository)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, "new/new.cfg")
+    assert (repository / "new" / "new.cfg").read_text() == MINE
+    assert state_of(repository) == before
+
+
+@pytest.mark.parametrize("name", [b"caf\xe9.cfg", b"caf\xe9/settings.cfg"])
+def test_a_file_name_that_is_not_utf_8_is_seen(repository: Path, name: bytes) -> None:
+    mine = os.fsdecode(name)
+    track_on(repository, CLEAN_TASK, mine)
+    ignore(repository, "*.cfg")
+    (repository / mine).parent.mkdir(exist_ok=True)
+    (repository / mine).write_text(MINE)
+    before = state_of(repository)
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 1, completed.stdout
+    assert "holds files that git does not track there" in completed.stderr
+    assert (repository / mine).read_text() == MINE
+    assert state_of(repository) == before
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+@pytest.mark.parametrize("own_repository", [False, True], ids=["folder", "repository"])
+def test_a_folder_inside_a_nested_repository_is_in_the_way(
+    repository: Path, direction: str, own_repository: bool
+) -> None:
+    track_on(repository, CLEAN_TASK if direction == "integrate" else MILESTONE, "vendor/lib/d")
+    ignore(repository, "vendor")
+    clone = repository / "vendor" / "lib"
+    folder = clone / "d"
+    folder.mkdir(parents=True)
+    fixture_repository.git(clone, "init", "--quiet")
+    (folder / "own.txt").write_text(MINE)
+    if own_repository:
+        fixture_repository.git(folder, "init", "--quiet")
+    named = "vendor/lib/d/" if own_repository else "vendor/lib/d/own.txt"
+    before = state_of(repository)
+
+    message = refused_precheck(repository, CLEAN_TASK, direction)
+    completed = integrate(repository, CLEAN_TASK, direction)
+
+    assert_refused_for_files_in_the_way(message, repository, named)
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, named)
+    assert (folder / "own.txt").read_text() == MINE
+    assert (folder / ".git").is_dir() == own_repository
+    assert state_of(repository) == before
+
+
+# A signing program that needs no key: it signs with a fixed text and, asked to
+# check a signature, prints a line, as gpg does.
+SIGNING_PROGRAM = """#!/bin/sh
+case "$*" in
+*--verify*)
+    echo "gpg: Signature made by nobody" >&2
+    ;;
+*)
+    cat > /dev/null
+    echo "[GNUPG:] SIG_CREATED " >&2
+    printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nnone\\n-----END PGP SIGNATURE-----\\n'
+    ;;
+esac
+"""
+
+
+def test_a_shown_signature_does_not_hide_a_file_of_a_replayed_commit(
+    repository: Path, tmp_path: Path
+) -> None:
+    set_task_strategy(repository, "rebase")
+    program = tmp_path / "sign.sh"
+    program.write_text(SIGNING_PROGRAM)
+    program.chmod(0o755)
+    fixture_repository.git(repository, "config", "gpg.program", str(program))
+    fixture_repository.git(repository, "config", "commit.gpgSign", "true")
+    track_on(repository, CLEAN_TASK)
+    fixture_repository.git(repository, "checkout", "--quiet", CLEAN_TASK)
+    fixture_repository.git(repository, "rm", "--quiet", IN_THE_WAY)
+    fixture_repository.git(repository, "commit", "--quiet", "--message", f"Remove {IN_THE_WAY}")
+    fixture_repository.git(repository, "checkout", "--quiet", "master")
+    fixture_repository.git(repository, "config", "commit.gpgSign", "false")
+    fixture_repository.git(repository, "config", "log.showSignature", "true")
+    ignore(repository, IN_THE_WAY)
+    (repository / IN_THE_WAY).write_text(MINE)
+
+    message = refused_precheck(repository, CLEAN_TASK, "integrate")
+
+    assert_refused_for_files_in_the_way(message, repository, IN_THE_WAY)
+    assert (repository / IN_THE_WAY).read_text() == MINE
+
+
+SUBMODULE = "libs/sub"
+
+
+def add_submodule(repository: Path, source: Path) -> Path:
+    """Commit a submodule, cloned from *source*, on `master`, and return its folder."""
+    fixture_repository.git(repository, "init", "--quiet", str(source))
+    commit_in(source, "inside.txt")
+    fixture_repository.git(
+        repository, "-c", "protocol.file.allow=always",
+        "submodule", "--quiet", "add", str(source), SUBMODULE,
+    )
+    fixture_repository.git(repository, "commit", "--quiet", "--message", f"Add {SUBMODULE}")
+    return repository / SUBMODULE
+
+
+def commit_in(directory: Path, name: str) -> None:
+    """Commit a file *name* in the repository at *directory*, which may have no identity."""
+    (directory / name).write_text("tracked\n")
+    fixture_repository.git(directory, "add", name)
+    fixture_repository.git(
+        directory, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "--message", f"Add {name}",
+    )
+
+
+def refused_and_kept(repository: Path, direction: str, named: str) -> None:
+    """Both steps name *named* and the branches and the checkout stay as they were."""
+    before = state_of(repository)
+    message = refused_precheck(repository, CLEAN_TASK, direction)
+    completed = integrate(repository, CLEAN_TASK, direction)
+    assert_refused_for_files_in_the_way(message, repository, named)
+    assert completed.returncode == 1, completed.stdout
+    assert_refused_for_files_in_the_way(completed.stderr, repository, named)
+    assert state_of(repository) == before
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+@pytest.mark.parametrize("ignored", [False, True], ids=["untracked", "ignored"])
+@pytest.mark.parametrize("taken", [SUBMODULE, "libs"])
+def test_an_own_file_in_a_submodule_that_a_file_replaces_is_in_the_way(
+    repository: Path, tmp_path: Path, direction: str, ignored: bool, taken: str
+) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK if direction == "integrate" else MILESTONE, taken)
+    folder = add_submodule(repository, tmp_path / "source")
+    if ignored:
+        exclude = git_output(folder, "rev-parse", "--git-path", "info/exclude")
+        with (folder / exclude).open("a", encoding="utf-8") as handle:
+            handle.write("own.txt\n")
+    (folder / "own.txt").write_text(MINE)
+
+    refused_and_kept(repository, direction, f"{SUBMODULE}/own.txt")
+
+    assert (folder / "own.txt").read_text() == MINE
+
+
+@pytest.mark.parametrize("direction", ["integrate", "update"])
+def test_a_repository_that_only_a_submodule_folder_holds_is_in_the_way(
+    repository: Path, direction: str
+) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK if direction == "integrate" else MILESTONE, SUBMODULE)
+    folder = repository / SUBMODULE
+    folder.mkdir(parents=True)
+    fixture_repository.git(folder, "init", "--quiet")
+    commit_in(folder, "inside.txt")
+    fixture_repository.git(repository, "add", SUBMODULE)
+    fixture_repository.git(repository, "commit", "--quiet", "--message", f"Add {SUBMODULE}")
+
+    refused_and_kept(repository, direction, f"{SUBMODULE}/")
+
+    assert (folder / ".git").is_dir()
+
+
+def test_a_submodule_that_was_never_filled_keeps_the_files_in_its_folder(
+    repository: Path, tmp_path: Path
+) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK, SUBMODULE)
+    folder = add_submodule(repository, tmp_path / "source")
+    fixture_repository.git(repository, "submodule", "--quiet", "deinit", "--force", SUBMODULE)
+    (folder / "own.txt").write_text(MINE)
+
+    refused_and_kept(repository, "integrate", f"{SUBMODULE}/own.txt")
+
+    assert (folder / "own.txt").read_text() == MINE
+
+
+def test_a_clean_submodule_that_a_file_replaces_still_lands(
+    repository: Path, tmp_path: Path
+) -> None:
+    set_task_strategy(repository, "rebase")
+    track_on(repository, CLEAN_TASK, SUBMODULE)
+    add_submodule(repository, tmp_path / "source")
+    precheck(repository, CLEAN_TASK, "integrate")
+
+    completed = integrate(repository, CLEAN_TASK, "integrate")
+
+    assert completed.returncode == 0, completed.stderr
+    assert git_output(repository, "show", f"{MILESTONE}:{SUBMODULE}") == "tracked"
+
+
+def test_a_folder_that_cannot_be_looked_into_is_named(repository: Path) -> None:
+    track_on(repository, CLEAN_TASK, "closed/inside.txt")
+    closed = repository / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+    try:
+        if os.access(closed, os.X_OK):
+            pytest.skip("this user may look into every folder")
+        message = refused_precheck(repository, CLEAN_TASK, "integrate")
+    finally:
+        closed.chmod(0o755)
+
+    said = " ".join(message.split())
+    assert f"precheck: {closed} cannot be looked into (Permission denied)" in said
+    assert said.endswith("then run again. Nothing was changed")
+    assert "Traceback" not in message
