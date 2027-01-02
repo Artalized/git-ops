@@ -131,7 +131,10 @@ def main() -> None:
                         problems = [integration_merge.failure_text(failing)]
                         pending["output"] = problems[0]
                 results = pending.get("results", [])
-                diff = pipeline_ops.git("diff", pending["tree"], tree)
+                # The user's diff settings must not make the report's diff unreadable.
+                diff = pipeline_ops.git(
+                    "diff", "--no-ext-diff", "--no-textconv", "--no-color", pending["tree"], tree
+                )
                 if not problems:
                     reason = pending["reason"] + _one_sided(pending, tree)
                     integration_merge.commit_repair(state, name, worktree)
@@ -144,6 +147,8 @@ def main() -> None:
                         diff,
                         pending["output"],
                     )
+                    changed = set(integration.changed_files(pending["tree"], tree))
+                    state["records"][name].update(changes.repaired_test_files(changed))
                 elif pending["attempts"] < _ATTEMPTS:
                     verdict = "retry"
                     with Path(pending["briefing"]).open("a") as briefing:

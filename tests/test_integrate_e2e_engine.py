@@ -735,6 +735,88 @@ def test_a_conflicting_test_file_keeps_the_tests_of_both_sides(
     assert "It changes test files: tests/test_app.py" in report
 
 
+def test_a_repaired_test_file_is_marked_in_the_report(e2e_harness, repository):
+    base = "def test_base():\n    pass\n"
+    repository.base({"tests/test_app.py": base})
+    for side in ("alpha", "beta"):
+        repository.branch(side, {"tests/test_app.py": f"{base}def test_{side}():\n    pass\n"})
+    kept = f"{base}def test_alpha():\n    pass\ndef test_beta():\n    pass\n"
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", {"tests/test_app.py": kept})
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert (
+        "In tests/test_app.py only recognized test names were checked, "
+        "and their assertions are not compared: read this diff.\n```diff"
+    ) in section
+
+
+def test_a_repair_of_unrecognized_tests_is_not_called_kept_by_name(e2e_harness, repository):
+    def java(*methods: str) -> str:
+        body = "".join(f"    void {method}() {{}}\n" for method in methods)
+        return f"class AppTest {{\n{body}}}\n"
+
+    repository.base({"src/AppTest.java": java("base")})
+    for side in ("alpha", "beta"):
+        repository.branch(side, {"src/AppTest.java": java("base", side)})
+    dropping = {"src/AppTest.java": java("base2", "alpha")}
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", dropping)
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert "recognized test names were checked" not in section
+    assert (
+        "In src/AppTest.java no test names were recognized, "
+        "so neither the tests nor their assertions were compared: read this diff.\n```diff"
+    ) in section
+
+
+def test_a_dropped_test_in_an_unrecognized_form_is_not_called_kept(e2e_harness, repository):
+    base = 'it("base", () => {});\n'
+    each = 'test.each([1])("beta %i", () => {});\n'
+    alpha = 'it("alpha", () => {});\n'
+    repository.base({"a.test.js": base})
+    repository.branch("alpha", {"a.test.js": base + alpha})
+    # The second file keeps the branch in the result when the agent drops its test.
+    repository.branch("beta", {"a.test.js": base + each, "beta.txt": "beta\n"})
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", {"a.test.js": base + alpha})
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert "-test.each" in section
+    assert "kept by name" not in section
+    assert (
+        "In a.test.js only recognized test names were checked, "
+        "and their assertions are not compared: read this diff.\n```diff"
+    ) in section
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"), [("diff.external", "/bin/echo"), ("color.ui", "always")]
+)
+def test_the_users_diff_settings_do_not_hide_a_repaired_test_file(
+    e2e_harness, repository, setting, value
+):
+    base = "def test_base():\n    pass\n"
+    repository.base({"tests/test_app.py": base})
+    for side in ("alpha", "beta"):
+        repository.branch(side, {"tests/test_app.py": f"{base}def test_{side}():\n    pass\n"})
+    kept = f"{base}def test_alpha():\n    pass\ndef test_beta():\n    pass\n"
+    repository.git("config", setting, value)
+
+    result, _ = _resolve(e2e_harness, repository, "alpha beta", {"tests/test_app.py": kept})
+
+    section = _report(result).split("### beta: ")[1].split("## ")[0]
+    assert section.startswith("merged with help from an agent")
+    assert (
+        "In tests/test_app.py only recognized test names were checked, "
+        "and their assertions are not compared: read this diff.\n```diff\ndiff --git "
+    ) in section
+
+
 def test_a_path_outside_the_worktree_is_not_written(e2e_harness, repository):
     _conflicting(repository)
 

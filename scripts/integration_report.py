@@ -20,6 +20,10 @@ import integration
 import integration_protected
 import integration_tests
 
+# The README quotes both.
+ASSERTIONS_NOT_COMPARED = "their assertions are not compared"
+NOTHING_COMPARED = "neither the tests nor their assertions were compared"
+
 
 def _flags(state: dict[str, Any], name: str) -> list[str]:
     """Name what the branch changes in the way it is judged."""
@@ -54,6 +58,25 @@ def _tests_line(record: dict[str, Any]) -> str:
     return f"Tests after this merge: {tests}"
 
 
+def _assertions_lines(record: dict[str, Any]) -> list[str]:
+    """Say, for a repair that is kept, what the check of a repaired test file leaves open."""
+    if record["outcome"] == integration.SET_ASIDE:
+        return []
+    findings = (
+        (
+            "names_checked",
+            f"only recognized test names were checked, and {ASSERTIONS_NOT_COMPARED}",
+        ),
+        ("names_unrecognized", f"no test names were recognized, so {NOTHING_COMPARED}"),
+    )
+    # A record written by an older version of the pack has neither list.
+    return [
+        f"In {', '.join(record[key])} {finding}: read this diff."
+        for key, finding in findings
+        if record.get(key)
+    ]
+
+
 def _branch_section(name: str, record: dict[str, Any], flags: list[str]) -> list[str]:
     lines = [f"### {name}: {record['outcome']}"]
     if record["reason"]:
@@ -68,6 +91,7 @@ def _branch_section(name: str, record: dict[str, Any], flags: list[str]) -> list
             "discarded" if record["outcome"] == integration.SET_ASIDE else "included in the result"
         )
         lines.append(f"Changes made by the agent ({kept}):")
+        lines += _assertions_lines(record)
         lines.append(f"```diff\n{record['diff'].rstrip()}\n```")
     return lines
 

@@ -152,8 +152,11 @@ pipeline looks for a test command in `Makefile`, `package.json`, `pyproject.toml
   like, and the scripts the commands name) or test files that did not conflict. A conflict in such
   a command file, and a conflict without markers (binary, or changed on one side and deleted on the
   other), sets the branch aside.
-- A conflicting test file must keep the tests of both sides by name. Weakened assertions are not
-  detected; read the agent's diff in the report.
+- A conflicting test file must keep the tests of both sides by name. Names are only checked where
+  they are recognized (Python, Go, Rust, JavaScript/TypeScript, Dart) and not in every form: a
+  `test.each` title, for example, is not. Weakened assertions are not detected. Above the agent's
+  diff of such a file the report says "their assertions are not compared", or, where no test names
+  were recognized, "neither the tests nor their assertions were compared"; read that diff.
 - Only the approved commit is pushed. A file of yours that git ignores is never overwritten.
 - A cancelled run, and a run whose agent step failed (no assistant login, for example), leave the
   worktree under `.worktrees/artalized-integrate/`. Continuing the failed run uses it again; a new run
