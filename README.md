@@ -73,10 +73,35 @@ from the same rules. Change them here; Atlas takes a newer version with its `too
 `clean-up` takes the input `branches`: local branches, separated by spaces. It judges each one again
 right before deleting it, and prints the command that brings it back. Nothing on a remote is deleted.
 
-It deletes a branch only when a rule lands its type by squash and its parent has all of its work: a
-merge would change nothing, or one commit of the parent made exactly the branch's change and no
-later one undid it. It keeps a branch that is open in any working tree, and the long-lived ones,
-which are `requirements` unless `.artalized/branch-ops.json` says otherwise:
+It deletes a branch only when its parent has taken it. The strategy of the branch's type decides how
+that is judged:
+
+- `squash`: a merge would change nothing, or one commit of the parent made exactly the branch's
+  change and no later one undid it. A new branch without commits passes too.
+- Any other strategy, such as `merge`: every commit of the branch is in the parent, and the branch's
+  tip is not on the parent's first-parent history, which is what `git merge --no-ff` leaves.
+  - A branch that the parent was fast-forwarded to is kept, and so is a new branch while its tip is
+    on the parent's first-parent history.
+  - A new branch whose tip came into the parent through a merge counts as merged. It has no commits
+    to lose.
+  - A merge commit that was later reverted still counts, because the commits stay in the parent's
+    history.
+  - The branch is also kept while another branch has it as its parent, or has unfinished work on top
+    of its commits.
+- A type without a strategy, the trunk, is never deleted.
+
+Each line of the output says what was found:
+
+```text
+Deleted release/1.5, whose commits master has through a merge commit. To bring it back: git branch release/1.5 1a2b3c4
+Kept release/2.0: master has no merge commit for it, so it is new or was fast-forwarded
+Kept hotfix/crash: release/2.1 builds on it
+Kept develop: it is a branch that others land in by the rules
+```
+
+It also keeps a branch that is open in any working tree, a branch that the rules name as one that
+others land in (the trunk, `develop`, and every branch that `parents` names as a parent), and the
+long-lived ones, which are `requirements` unless `.artalized/branch-ops.json` says otherwise:
 
 ```json
 {"longLived": ["requirements", "docs-site"]}

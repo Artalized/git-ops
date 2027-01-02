@@ -32,6 +32,7 @@ import merged_branches
 
 TASK = "task/clean-widget"
 MILESTONE = "milestone/v2-auth"
+RELEASE = "release/1.5"
 
 
 @pytest.fixture
@@ -52,6 +53,22 @@ def squash(workspace: Path, name: str = TASK) -> None:
     git(workspace, "checkout", "--quiet", MILESTONE)
     git(workspace, "merge", "--quiet", "--squash", name)
     git(workspace, "commit", "--quiet", "--message", f"Integrate {name} (squashed)")
+
+
+def merge_commit(workspace: Path, name: str, parent: str) -> None:
+    git(workspace, "checkout", "--quiet", parent)
+    git(workspace, "merge", "--quiet", "--no-ff", "--no-edit", name)
+
+
+def configure(workspace: Path, **settings: object) -> None:
+    directory = workspace / ".artalized"
+    directory.mkdir()
+    (directory / "branch-ops.json").write_text(json.dumps(settings))
+
+
+def merge_milestone(workspace: Path, parent: str = "develop") -> None:
+    merge_commit(workspace, MILESTONE, parent)
+    git(workspace, "checkout", "--quiet", "--detach")
 
 
 def commit_widget(workspace: Path, content: str) -> None:
@@ -194,3 +211,283 @@ def test_a_clean_up_keeps_long_lived_branches(workspace):
     shutil.rmtree(settings)
     reasons = merged_branches.reasons_to_keep(branch_topology.GitSource(workspace), {})
     assert reasons["requirements"] == "long-lived"
+
+
+def test_a_clean_up_deletes_a_branch_that_was_merged_with_a_merge_commit(workspace):
+    merge_commit(workspace, RELEASE, "master")
+    commit = output(workspace, "rev-parse", RELEASE)
+
+    completed = clean_up(workspace, RELEASE)
+
+    assert completed.returncode == 0, completed.stderr
+    assert RELEASE not in branches(workspace)
+    undo = f"Deleted {RELEASE}, whose commits master has through a merge commit. To bring it back: "
+    assert completed.stdout.startswith(undo)
+    command = completed.stdout.strip().removeprefix(undo)
+    subprocess.run(command, shell=True, cwd=workspace, check=True)
+    assert output(workspace, "rev-parse", RELEASE) == commit
+
+
+def test_a_clean_up_keeps_a_branch_that_went_on_after_its_merge_commit(workspace):
+    merge_commit(workspace, RELEASE, "master")
+    git(workspace, "checkout", "--quiet", "-b", "hotfix/crash", "master")
+    fixture_repository.commit_file(workspace, "hotfix.txt", "Fix the crash")
+    merge_commit(workspace, "hotfix/crash", "master")
+    git(workspace, "checkout", "--quiet", RELEASE)
+    fixture_repository.commit_file(workspace, "release.txt", "Cut 1.5 RC 2")
+    git(workspace, "checkout", "--quiet", "master")
+
+    completed = clean_up(workspace, RELEASE, "hotfix/crash")
+
+    assert completed.returncode == 0, completed.stderr
+    assert "hotfix/crash" not in branches(workspace)
+    assert RELEASE in branches(workspace)
+    assert f"Kept {RELEASE}: master does not have all of its work" in completed.stdout
+
+
+def test_a_clean_up_tells_a_new_branch_from_one_merged_with_a_merge_commit(workspace):
+    merge_commit(workspace, RELEASE, "master")
+    git(workspace, "branch", "release/2.0", "master")
+    git(workspace, "checkout", "--quiet", "-b", "hotfix/typo", "master")
+    fixture_repository.commit_file(workspace, "hotfix.txt", "Fix the typo")
+    git(workspace, "checkout", "--quiet", "master")
+    git(workspace, "merge", "--quiet", "--ff-only", "hotfix/typo")
+
+    completed = clean_up(workspace, RELEASE, "release/2.0", "hotfix/typo")
+
+    assert completed.returncode == 0, completed.stderr
+    deleted = f"Deleted {RELEASE}, whose commits master has through a merge commit."
+    assert deleted in completed.stdout
+    for name in ("release/2.0", "hotfix/typo"):
+        reason = "master has no merge commit for it, so it is new or was fast-forwarded"
+        assert name in branches(workspace)
+        assert f"Kept {name}: {reason}" in completed.stdout
+
+
+def test_a_clean_up_still_deletes_a_new_branch_of_a_squash_type(workspace):
+    git(workspace, "branch", "task/empty", MILESTONE)
+    completed = clean_up(workspace, "task/empty")
+    assert completed.stdout.startswith("Deleted task/empty. To bring it back: ")
+    assert "task/empty" not in branches(workspace)
+
+
+def test_a_clean_up_keeps_a_merge_commit_branch_that_is_open_in_a_worktree(workspace):
+    merge_commit(workspace, RELEASE, "master")
+    git(workspace, "worktree", "add", "--quiet", str(workspace / ".worktrees/release"), RELEASE)
+    completed = clean_up(workspace, RELEASE)
+    assert "it is open in " in completed.stderr
+    assert RELEASE in branches(workspace)
+
+
+def test_a_clean_up_keeps_a_long_lived_branch_merged_with_a_merge_commit(workspace):
+    merge_commit(workspace, RELEASE, "master")
+    settings = workspace / ".artalized"
+    settings.mkdir()
+    (settings / "branch-ops.json").write_text(json.dumps({"longLived": [RELEASE]}))
+    assert "it is long-lived" in clean_up(workspace, RELEASE).stderr
+    assert RELEASE in branches(workspace)
+
+
+def test_a_clean_up_keeps_a_merge_commit_branch_that_others_build_on(workspace):
+    merge_commit(workspace, "develop", "master")
+    git(workspace, "checkout", "--quiet", "--detach")
+    completed = clean_up(workspace, "develop")
+    assert completed.returncode == 1
+    assert "develop: it is a branch that others land in by the rules" in completed.stderr
+    assert "develop" in branches(workspace)
+
+
+def test_the_trunk_and_a_type_without_a_strategy_are_never_merged(workspace):
+    source = branch_topology.GitSource(workspace)
+    merge_commit(workspace, RELEASE, "master")
+    release = {"name": RELEASE, "strategy": "merge"}
+    assert merged_branches.is_merged(source, release, "master")
+    assert not merged_branches.is_merged(source, {**release, "strategy": None}, "master")
+    missing = merged_branches.merge_state(source, release, "no-such-branch")
+    assert missing == merged_branches.NOT_MERGED
+
+
+def test_a_clean_up_keeps_a_merged_milestone_with_an_open_task(workspace):
+    merge_milestone(workspace)
+    completed = clean_up(workspace, MILESTONE)
+    assert f"{MILESTONE}: {TASK}, task/login-form build on it" in completed.stderr
+    assert MILESTONE in branches(workspace)
+
+
+def test_a_clean_up_keeps_a_merged_hotfix_with_a_release_on_top(workspace):
+    git(workspace, "checkout", "--quiet", "-b", "hotfix/crash", "master")
+    fixture_repository.commit_file(workspace, "hotfix.txt", "Fix the crash")
+    git(workspace, "checkout", "--quiet", "-b", "release/2.0")
+    fixture_repository.commit_file(workspace, "release.txt", "Cut 2.0 RC")
+    merge_commit(workspace, "hotfix/crash", "master")
+
+    completed = clean_up(workspace, "hotfix/crash")
+
+    assert "hotfix/crash: release/2.0 builds on it" in completed.stderr
+    assert "hotfix/crash" in branches(workspace)
+
+
+def test_a_task_created_after_the_merge_does_not_keep_the_milestone(workspace):
+    git(workspace, "branch", "--quiet", "-D", TASK, "task/login-form")
+    merge_milestone(workspace)
+    git(workspace, "checkout", "--quiet", "-b", "task/later", "develop")
+    fixture_repository.commit_file(workspace, "later.txt", "Start later work")
+
+    completed = clean_up(workspace, MILESTONE)
+
+    assert completed.returncode == 0, completed.stderr
+    assert MILESTONE not in branches(workspace)
+
+
+@pytest.mark.parametrize("changed_afterwards", [False, True])
+def test_a_task_squashed_into_the_milestone_does_not_keep_it(workspace, changed_afterwards):
+    git(workspace, "branch", "--quiet", "-D", "task/login-form")
+    squash(workspace)
+    if changed_afterwards:
+        commit_widget(workspace, "Something else\n")
+    merge_milestone(workspace)
+
+    completed = clean_up(workspace, MILESTONE)
+
+    assert completed.returncode == 0, completed.stderr
+    assert MILESTONE not in branches(workspace)
+    assert TASK in branches(workspace)
+
+
+def test_a_clean_up_names_the_branches_whose_parent_a_merged_branch_still_is(workspace):
+    configure(workspace, parents={MILESTONE: "master"})
+    merge_milestone(workspace, "master")
+    completed = clean_up(workspace, MILESTONE)
+    assert f"{MILESTONE}: it is the parent of {TASK}, task/login-form" in completed.stderr
+    assert MILESTONE in branches(workspace)
+
+
+@pytest.mark.parametrize("settings", [{}, {"longLived": ["docs-site"]}])
+def test_a_clean_up_keeps_a_merged_integration_branch_without_children(workspace, settings):
+    git(workspace, "branch", "--quiet", "-D", TASK, "task/login-form", MILESTONE)
+    merge_commit(workspace, "develop", "master")
+    configure(workspace, **settings)
+
+    completed = clean_up(workspace, "develop")
+
+    assert "develop: it is a branch that others land in by the rules" in completed.stderr
+    assert "develop" in branches(workspace)
+
+
+def test_every_branch_that_the_rules_name_as_a_landing_target_stays(workspace):
+    configuration = {
+        "root": "trunk",
+        "parents": {"task/x": "integration"},
+        "types": [{"upstream": None}, {"upstream": "next"}, {"upstream": {"fallback": "spare"}}],
+    }
+    reasons = merged_branches.reasons_to_keep(branch_topology.GitSource(workspace), configuration)
+    for name in ("trunk", "integration", "next", "spare"):
+        assert reasons[name] == "a branch that others land in by the rules"
+
+
+def test_a_reverted_merge_commit_still_counts_as_merged(workspace):
+    merge_commit(workspace, RELEASE, "master")
+    git(workspace, "revert", "--no-edit", "--mainline", "1", "HEAD")
+    completed = clean_up(workspace, RELEASE)
+    assert completed.returncode == 0, completed.stderr
+    assert RELEASE not in branches(workspace)
+
+
+def test_a_clean_up_says_when_a_branch_has_no_parent_here(workspace):
+    configure(workspace, parents={RELEASE: "gone"})
+    completed = clean_up(workspace, RELEASE)
+    assert f"{RELEASE}: it has no parent branch here" in completed.stderr
+    assert RELEASE in branches(workspace)
+
+
+@pytest.mark.parametrize(
+    "afterwards",
+    ["develop goes on", "merged back", "task from develop", "milestone from its start"],
+)
+def test_a_clean_up_deletes_a_merged_release_that_was_cut_from_develop(workspace, afterwards):
+    git(workspace, "checkout", "--quiet", "develop")
+    fixture_repository.commit_file(workspace, "develop.txt", "Ready for 2.0")
+    if afterwards == "milestone from its start":
+        git(workspace, "checkout", "--quiet", "-b", "milestone/other")
+        fixture_repository.commit_file(workspace, "other.txt", "Start the other milestone")
+    git(workspace, "checkout", "--quiet", "-b", "release/2.0", "develop")
+    fixture_repository.commit_file(workspace, "release.txt", "Cut 2.0 RC")
+    merge_commit(workspace, "release/2.0", "master")
+    if afterwards in ("merged back", "task from develop"):
+        merge_commit(workspace, "release/2.0", "develop")
+    if afterwards == "task from develop":
+        git(workspace, "checkout", "--quiet", "-b", "task/later")
+        fixture_repository.commit_file(workspace, "later.txt", "Start later work")
+    git(workspace, "checkout", "--quiet", "develop")
+    fixture_repository.commit_file(workspace, "develop.txt", "Work after the release")
+    git(workspace, "checkout", "--quiet", "--detach")
+
+    completed = clean_up(workspace, "release/2.0")
+
+    assert completed.returncode == 0, completed.stderr
+    assert "release/2.0" not in branches(workspace)
+
+
+def test_a_clean_up_keeps_a_merged_milestone_that_a_task_took_in_by_a_merge(workspace):
+    git(workspace, "branch", "milestone/m", "develop")
+    git(workspace, "checkout", "--quiet", "-b", "task/a", "develop")
+    fixture_repository.commit_file(workspace, "task.txt", "Start the task")
+    git(workspace, "checkout", "--quiet", "milestone/m")
+    fixture_repository.commit_file(workspace, "milestone-m.txt", "Start the milestone")
+    merge_commit(workspace, "milestone/m", "task/a")
+    merge_commit(workspace, "milestone/m", "develop")
+    git(workspace, "checkout", "--quiet", "--detach")
+
+    completed = clean_up(workspace, "milestone/m")
+
+    assert "milestone/m: task/a builds on it" in completed.stderr
+    assert "milestone/m" in branches(workspace)
+
+
+def test_a_branch_that_git_cannot_judge_is_kept_and_the_others_are_still_judged(workspace):
+    squash(workspace)
+    merge_commit(workspace, RELEASE, "master")
+    (workspace / ".git/refs/heads/broken").write_text("1" * 40 + "\n")
+
+    completed = clean_up(workspace, RELEASE, TASK)
+
+    assert completed.returncode == 0, completed.stderr
+    assert f"Kept {RELEASE}: git could not judge it: " in completed.stdout
+    assert f"Deleted {TASK}." in completed.stdout
+    assert (workspace / ".git/refs/heads" / RELEASE).exists()
+
+
+@pytest.mark.parametrize("goes_on", [True, False])
+def test_a_task_merged_into_its_milestone_keeps_it_only_when_it_went_on(workspace, goes_on):
+    git(workspace, "checkout", "--quiet", "-b", "milestone/m", "develop")
+    fixture_repository.commit_file(workspace, "milestone-m.txt", "Start the milestone")
+    git(workspace, "checkout", "--quiet", "-b", "task/a")
+    fixture_repository.commit_file(workspace, "task.txt", "Start the task")
+    merge_commit(workspace, "task/a", "milestone/m")
+    if goes_on:
+        git(workspace, "checkout", "--quiet", "task/a")
+        fixture_repository.commit_file(workspace, "task.txt", "Go on with the task")
+    merge_commit(workspace, "milestone/m", "develop")
+    git(workspace, "checkout", "--quiet", "--detach")
+
+    completed = clean_up(workspace, "milestone/m")
+
+    assert ("milestone/m" in branches(workspace)) == goes_on
+    assert ("milestone/m: task/a builds on it" in completed.stderr) == goes_on
+
+
+def test_a_clean_up_keeps_a_milestone_that_a_later_one_was_merged_back_into(workspace):
+    git(workspace, "checkout", "--quiet", "-b", "milestone/m", "develop")
+    fixture_repository.commit_file(workspace, "milestone-m.txt", "Start the milestone")
+    git(workspace, "checkout", "--quiet", "-b", "milestone/n")
+    fixture_repository.commit_file(workspace, "milestone-n.txt", "Start the next milestone")
+    merge_commit(workspace, "milestone/n", "milestone/m")
+    git(workspace, "checkout", "--quiet", "milestone/n")
+    fixture_repository.commit_file(workspace, "milestone-n.txt", "Go on with the next milestone")
+    merge_commit(workspace, "milestone/m", "develop")
+    git(workspace, "checkout", "--quiet", "--detach")
+
+    completed = clean_up(workspace, "milestone/m")
+
+    assert "milestone/m: milestone/n builds on it" in completed.stderr
+    assert "milestone/m" in branches(workspace)
